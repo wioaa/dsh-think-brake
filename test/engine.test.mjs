@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BrakeEngine, buildFinalFollowupMessage } from '../engine.js';
+import { BrakeEngine, buildFinalFollowupMessage, buildDegenerationFollowupMessage, LEVEL_HARD } from '../engine.js';
 import { normalizeConfig } from '../config.js';
 import { MetricsStore } from '../metrics.js';
 
@@ -884,6 +884,199 @@ test('default degeneration recovery reports no synthetic budget hits or saved st
   assert.equal(engine.totals.softHits, 0);
   assert.equal(engine.totals.hardHits, 0);
   assert.equal(engine.totals.estimatedSavedSteps, 0);
+});
+
+const LEXICAL_LOOP = 'We should inspect every possibility before answering and verify the result carefully. ';
+const LEXICAL_VARIANT = Array.from({ length: 6 }, (_, index) => LEXICAL_LOOP
+  .replace('We should', index % 2 === 0 ? 'We should' : 'we SHOULD')
+  .replace('every', index % 2 === 0 ? 'every' : 'EVERY')
+  .replace('.', ['.', '!', '?', ';', ',', '.'][index])).join('  ');
+
+test('optional token N-gram shadow mode records calibration features without changing braking', () => {
+  const engine = new BrakeEngine({ detector: { enabled: false }, tokenNgram: { enabled: true } });
+  const agent = { session: { id: 's-token-shadow' } };
+  beginTurn(engine, agent, NORMAL_PROMPT);
+  assert.equal(engine.onAssistantFrame(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: LEXICAL_VARIANT } }, T0), null);
+  const turn = engine.getTurn(agent);
+  assert.equal(turn.degenerationTriggered, false);
+  assert.equal(turn.requestCutoffRequested, false);
+  assert.equal(turn.softHits, 0);
+  assert.equal(turn.hardHits, 0);
+  closeTurn(engine, agent, T0 + 1);
+  const row = engine.history.at(-1);
+  assert.equal(row.degenerationTriggered, false);
+  assert.equal(row.degenerationReason, null);
+  assert.equal(row.cutoffReason, null);
+  assert.equal(row.tokenNgram.mode, 'shadow');
+  assert.equal(row.tokenNgram.tokenizer, 'lexical-v1');
+  assert.equal(row.tokenNgram.totalTokens, 72);
+  assert.equal(row.tokenNgram.wouldTriggerChecks > 0, true);
+  assert.equal(row.tokenNgram.checks > 0, true);
+  assert.equal(row.tokenNgram.maxOccurrences >= 3, true);
+  assert.equal(row.tokenNgram.maxRepeatedRatio >= 0.65, true);
+  assert.equal(row.tokenNgram.maxLongestRepeatedTokens >= 48, true);
+  assert.equal(engine.totals.degenerationHits, 0);
+  assert.equal(engine.totals.forcedFinals, 0);
+  assert.equal(engine.totals.softHits, 0);
+  assert.equal(engine.totals.hardHits, 0);
+  assert.equal(engine.totals.estimatedSavedSteps, 0);
+});
+
+test('explicit token N-gram enforcement brakes a lexical loop and uses the bounded recovery path', () => {
+  const events = [];
+  const engine = new BrakeEngine({
+    detector: { enabled: false },
+    tokenNgram: { enabled: true, mode: 'enforce' },
+  }, { onEvent: (event, fields) => events.push({ event, fields }) });
+  const agent = { session: { id: 's-token-enforce' } };
+  beginTurn(engine, agent, NORMAL_PROMPT);
+  const result = engine.onAssistantFrame(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: LEXICAL_VARIANT } }, T0);
+  assert.equal(result?.forceFinal?.reason, 'degeneration-token-ngram');
+  assert.match(result.forceFinal.detail, /lexical|token|词法/);
+  const turn = engine.getTurn(agent);
+  assert.equal(turn.degenerationTriggered, true);
+  assert.equal(turn.degenerationReason, 'degeneration-token-ngram');
+  assert.equal(turn.requestCutoffRequested, true);
+  assert.equal(turn.forcedFinal, false);
+  assert.equal(turn.level, LEVEL_HARD);
+  assert.equal(turn.softHits, 0);
+  assert.equal(turn.hardHits, 0);
+  const warned = events.find(entry => entry.event === 'token-ngram/would-trigger');
+  assert.equal(warned.fields.enforced, true);
+  assert.equal(warned.fields.late, false);
+  assert.equal(warned.fields.ngramMode, 'enforce');
+  assert.equal(warned.fields.operatingMode, 'auto');
+  assert.equal(warned.fields.wouldTrigger, true);
+  assert.equal(warned.fields.channel, 'reasoning');
+  assert.equal(events.some(entry => entry.event === 'token-ngram/features'), true);
+  const detected = events.find(entry => entry.event === 'degeneration/detected');
+  assert.equal(detected.fields.reason, 'degeneration-token-ngram');
+  assert.equal(detected.fields.source, 'token-ngram');
+  assert.equal(detected.fields.metrics.kind, 'lexical-token-ngram');
+  assert.equal(detected.fields.metrics.tokenizer, 'lexical-v1');
+
+  const begun = engine.beginForcedFinal(agent, result.forceFinal.reason, result.forceFinal.detail, T0 + 1);
+  assert.equal(begun.followup, true);
+  assert.equal(begun.recoveryAttempt, 1);
+  assert.equal(begun.limit, 9000);
+  const answer = buildDegenerationFollowupMessage({ reason: result.forceFinal.reason, attempt: begun.recoveryAttempt });
+  assert.match(answer, /lexical token sequence kept repeating/);
+  closeTurn(engine, agent, T0 + 2, 1, { kind: 'aborted', reason: { kind: 'hook', reason: 'think-brake: degeneration-token-ngram' } });
+  const row = engine.history.at(-1);
+  assert.equal(row.degenerationTriggered, true);
+  assert.equal(row.degenerationReason, 'degeneration-token-ngram');
+  assert.equal(row.cutoffReason, 'degeneration-token-ngram');
+  assert.equal(row.outcome, 'aborted:hook:think-brake: degeneration-token-ngram');
+  assert.equal(row.forcedFinal, false);
+  assert.equal(row.tokenNgram.wouldTriggerChecks > 0, true);
+  assert.equal(engine.totals.degenerationHits, 1);
+  assert.equal(engine.totals.forcedFinals, 0);
+  assert.equal(engine.totals.softHits, 0);
+  assert.equal(engine.totals.hardHits, 0);
+  assert.equal(engine.totals.estimatedSavedSteps, 0);
+});
+
+test('hard rules stay authoritative and continue to protect visible output when token N-gram is enabled', () => {
+  const events = [];
+  const engine = new BrakeEngine({
+    detector: { enabled: true, maxRecoveryAttempts: 2 },
+    tokenNgram: { enabled: true, mode: 'enforce' },
+  }, { onEvent: (event, fields) => events.push({ event, fields }) });
+  const agent = { session: { id: 's-token-hard-order' } };
+  beginTurn(engine, agent, NORMAL_PROMPT);
+  const both = engine.onAssistantFrame(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: LEXICAL_LOOP.repeat(8) } }, T0);
+  assert.equal(both?.forceFinal?.reason, 'degeneration-repetition');
+  const detected = events.find(entry => entry.event === 'degeneration/detected');
+  assert.equal(detected.fields.source, 'hard-rule');
+  assert.equal(detected.fields.reason, 'degeneration-repetition');
+  const shadowed = events.find(entry => entry.event === 'token-ngram/would-trigger');
+  assert.equal(shadowed.fields.enforced, false, 'token N-gram did not claim enforcement when a hard rule matched first');
+  assert.equal(shadowed.fields.ngramMode, 'enforce');
+
+  const visibleOnly = new BrakeEngine({ tokenNgram: { enabled: true, mode: 'enforce' } });
+  const visibleAgent = { session: { id: 's-token-hard-visible' } };
+  beginTurn(visibleOnly, visibleAgent, NORMAL_PROMPT);
+  const hard = visibleOnly.onAssistantFrame(visibleAgent, { type: 'chunk', chunk: { type: 'text-delta', text: LEXICAL_LOOP.repeat(8) } }, T0);
+  assert.equal(hard?.forceFinal?.reason, 'degeneration-repetition', 'default token channels ignore visible, but hard rules still cut it');
+  assert.equal(visibleOnly.getTurn(visibleAgent).tokenNgram.summary().totalTokens, 0);
+});
+
+test('token N-gram enforcement in remind mode remembers the hit so switching to auto engages the brake', () => {
+  const engine = new BrakeEngine({
+    mode: 'remind',
+    detector: { enabled: false },
+    tokenNgram: { enabled: true, mode: 'enforce' },
+  });
+  const agent = { session: { id: 's-token-remind-latch' } };
+  beginTurn(engine, agent, NORMAL_PROMPT);
+  assert.equal(engine.onAssistantFrame(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: LEXICAL_VARIANT } }, T0), null);
+  assert.equal(engine.getTurn(agent).degenerationTriggered, true);
+  assert.equal(engine.getTurn(agent).degenerationReason, 'degeneration-token-ngram');
+  assert.equal(engine.getTurn(agent).requestCutoffRequested, false);
+  const switched = engine.parseCommand(agent, 'auto', T0 + 1);
+  assert.equal(switched.ok, true);
+  assert.equal(switched.forceFinal.reason, 'degeneration-token-ngram');
+  assert.equal(engine.modeOf(agent), 'auto');
+  const begun = engine.beginForcedFinal(agent, switched.forceFinal.reason, switched.forceFinal.detail, T0 + 2);
+  assert.equal(begun.followup, true);
+  const repeatedResume = engine.onSessionEvent(agent, { type: 'user/message', data: human('think carefully') }, T0 + 3);
+  assert.equal(repeatedResume ?? null, null, 'an already-forced recovery does not queue a second cancellation');
+  assert.equal(engine.modeOf(agent), 'auto');
+});
+
+test('natural-language resume during a token N-gram remind latch engages force-final through the session event', () => {
+  for (const phrase of ['恢复刹车', 'think carefully']) {
+    const engine = new BrakeEngine({
+      mode: 'remind',
+      detector: { enabled: false },
+      tokenNgram: { enabled: true, mode: 'enforce' },
+    });
+    const agent = { session: { id: `s-token-natural-${phrase}` } };
+    beginTurn(engine, agent, NORMAL_PROMPT);
+    assert.equal(engine.onAssistantFrame(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: LEXICAL_VARIANT } }, T0), null);
+    const turn = engine.getTurn(agent);
+    assert.equal(turn.degenerationTriggered, true);
+    assert.equal(turn.requestCutoffRequested, false);
+    const resumed = engine.onSessionEvent(agent, { type: 'user/message', data: human(phrase) }, T0 + 1);
+    assert.equal(resumed?.forceFinal?.reason, 'degeneration-token-ngram', phrase);
+    assert.equal(engine.modeOf(agent), 'auto');
+    assert.equal(turn.requestCutoffRequested, false, 'switching mode only requests cancellation; the host begins forced final');
+    const begun = engine.beginForcedFinal(agent, resumed.forceFinal.reason, resumed.forceFinal.detail, T0 + 2);
+    assert.equal(begun.followup, true);
+    assert.equal(turn.requestCutoffRequested, true);
+    assert.equal(turn.promptChars, NORMAL_PROMPT.length, 'a later natural-language command does not reclassify the original task');
+  }
+});
+
+test('switching to off before close cancels pending token N-gram tail analysis and logs no late features', () => {
+  const events = [];
+  const engine = new BrakeEngine({
+    detector: { enabled: false },
+    tokenNgram: { enabled: true, mode: 'enforce' },
+  }, { onEvent: (event, fields) => events.push({ event, fields }) });
+  const agent = { session: { id: 's-token-off-tail' } };
+  beginTurn(engine, agent, NORMAL_PROMPT);
+  const tokens = Array.from({ length: 48 }, (_, index) => `safe${String.fromCharCode(97 + Math.floor(index / 26))}${String.fromCharCode(97 + (index % 26))}`);
+  assert.equal(engine.onAssistantFrame(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: tokens.join(' ') } }, T0), null);
+  assert.equal(engine.getTurn(agent).tokenNgram.summary().totalTokens, 47, 'the final unterminated word is still pending');
+  assert.equal(engine.parseCommand(agent, 'off', T0 + 1).ok, true);
+  closeTurn(engine, agent, T0 + 2);
+  const row = engine.history.at(-1);
+  assert.equal(row.tokenNgram.totalTokens, 47);
+  assert.equal(row.tokenNgram.checks, 0);
+  assert.equal(row.tokenNgram.wouldTriggerChecks, 0);
+  assert.equal(events.some(entry => entry.event === 'token-ngram/features'), false);
+  assert.equal(events.some(entry => entry.event === 'token-ngram/would-trigger'), false);
+});
+
+test('token N-gram remains absent from turn records when its opt-in default is disabled', () => {
+  const engine = new BrakeEngine({ detector: { enabled: false } });
+  const agent = { session: { id: 's-token-default-off' } };
+  beginTurn(engine, agent, NORMAL_PROMPT);
+  assert.equal(engine.onAssistantFrame(agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: LEXICAL_VARIANT } }, T0), null);
+  assert.equal(engine.getTurn(agent).tokenNgram, null);
+  closeTurn(engine, agent, T0 + 1);
+  assert.equal('tokenNgram' in engine.history.at(-1), false);
 });
 
 function pick(object, keys) {

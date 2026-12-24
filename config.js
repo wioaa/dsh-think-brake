@@ -1,4 +1,5 @@
 import { normalizeDetectorConfig, DEFAULT_DETECTOR_CONFIG } from './detector.js';
+import { normalizeTokenNgramConfig, DEFAULT_TOKEN_NGRAM_CONFIG } from './token-ngram.js';
 
 export const DEFAULT_READ_ONLY_TOOLS = Object.freeze([
   'read',
@@ -111,6 +112,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   mode: 'auto',
   budgetEnabled: false,
   detector: DEFAULT_DETECTOR_CONFIG,
+  tokenNgram: DEFAULT_TOKEN_NGRAM_CONFIG,
   softSteps: 12,
   hardSteps: 24,
   softToolCalls: 20,
@@ -158,6 +160,7 @@ export function normalizeConfig(raw) {
     mode,
     budgetEnabled: booleanValue(raw, 'budgetEnabled', false),
     detector: normalizeDetectorConfig(raw.detector),
+    tokenNgram: normalizeTokenNgramConfig(raw.tokenNgram),
     softSteps: positiveNumber(raw, 'softSteps', 12, true),
     hardSteps: positiveNumber(raw, 'hardSteps', 24, true),
     softToolCalls: positiveNumber(raw, 'softToolCalls', 20, true),
