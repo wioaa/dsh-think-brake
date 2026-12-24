@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" role="img" aria-label="Think Brake">
+  <defs>
+    <linearGradient id="tb-body" x1="5" y1="4" x2="31" y2="32" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#14B8A6"/>
+      <stop offset="0.55" stop-color="#0F766E"/>
+      <stop offset="1" stop-color="#1E3A5F"/>
+    </linearGradient>
+    <linearGradient id="tb-spark" x1="12" y1="10" x2="25" y2="26" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFF7ED"/>
+      <stop offset="1" stop-color="#FDE68A"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="30" height="30" rx="9" fill="url(#tb-body)"/>
+  <path d="M11.5 10.5C8.7 10.5 6.5 12.7 6.5 15.4C6.5 17.9 8.3 19.9 10.8 20.3L16.2 26.4C16.7 27 17.6 27 18.1 26.5C18.6 26 18.7 25.2 18.3 24.6L17.4 22.9H23.6C26.5 22.9 28.8 20.6 28.8 17.7C28.8 15.9 27.9 14.3 26.5 13.4C26 11.7 24.4 10.4 22.5 10.4C21.9 10.4 21.3 10.6 20.8 10.9C19.9 9.3 18.2 8.3 16.3 8.3C14.5 8.3 12.9 9.2 11.9 10.5C11.8 10.5 11.6 10.5 11.5 10.5Z" fill="url(#tb-spark)"/>
+  <rect x="13.2" y="13.1" width="3.1" height="7.1" rx="1.55" fill="#B45309"/>
+  <rect x="18.1" y="13.1" width="3.1" height="7.1" rx="1.55" fill="#B45309"/>
+  <circle cx="27.8" cy="27.2" r="4.2" fill="#0B1220" stroke="#5EEAD4" stroke-width="1.4"/>
+  <path d="M25.9 27.2H29.7" stroke="#FDE68A" stroke-width="1.6" stroke-linecap="round"/>
+</svg>

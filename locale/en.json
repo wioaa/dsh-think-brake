@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Think Brake",
+    "description": "Interrupt degenerate generation: detect highly repetitive output, floods of empty lines or whitespace, and stop markers such as stopped or final emitted while generation continues. It cancels the run, withdraws tools, and asks for a bounded recovery answer."
+  }
+}
