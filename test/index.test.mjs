@@ -705,7 +705,7 @@ test('structured operational log captures a full recovery chain without leaking 
     assert.equal(recoveredFrame.detectorHit, false);
     assert.equal(recoveredFrame.forceFinal, false);
     const loaded = entries.find(entry => entry.event === 'plugin/loaded');
-    assert.equal(loaded.version, '0.3.0');
+    assert.equal(loaded.version, '0.4.0');
     assert.equal(loaded.detector.repeatCoverageMinOccurrences, 3);
     assert.equal(loaded.detector.maxRecoveryAttempts, 2);
     assert.equal(loaded.recovery.finalMaxTokens, 4096);
@@ -738,6 +738,184 @@ test('unwritable structured log location is fail-open and does not prevent recov
     await ctx.dispose();
     const metrics = JSON.parse(readFileSync(join(dir, 'metrics', 'metrics.json'), 'utf8'));
     assert.equal(metrics.turns[0].degenerationTriggered, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const LEXICAL_LOOP = 'We should inspect every possibility before answering and verify the result carefully. ';
+const LEXICAL_VARIANT = Array.from({ length: 6 }, (_, index) => LEXICAL_LOOP
+  .replace('We should', index % 2 === 0 ? 'We should' : 'we SHOULD')
+  .replace('every', index % 2 === 0 ? 'every' : 'EVERY')
+  .replace('.', ['.', '!', '?', ';', ',', '.'][index])).join('  ');
+
+test('token N-gram shadow mode records bounded calibration logs and metrics without cancelling', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'think-brake-index-'));
+  try {
+    const ctx = makeHarness();
+    const agent = makeAgent(ctx, 's-token-shadow-live');
+    ctx.agents.get = id => (id === 's-token-shadow-live' ? agent : undefined);
+    apply(ctx, {
+      detector: { enabled: false },
+      tokenNgram: { enabled: true, mode: 'shadow' },
+      metricsDir: dir,
+      logLevel: 'debug',
+    });
+    startTurn(ctx, agent, 1, '请说明一下日常生活中的一些现象，并给出你的看法。'.repeat(5));
+    step(ctx, agent, 1, 1);
+    frame(ctx, agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: LEXICAL_VARIANT } });
+    assert.equal(agent.cancelCalls.length, 0, 'shadow calibration never cancels');
+    assert.equal(agent.followups.length, 0);
+    assert.equal(agent.restrictions.length, 0);
+    endTurn(ctx, agent, 1);
+    await ctx.dispose();
+
+    const metrics = JSON.parse(readFileSync(join(dir, 'metrics.json'), 'utf8'));
+    const row = metrics.turns[0];
+    assert.equal(row.degenerationTriggered, false);
+    assert.equal(row.forcedFinal, false);
+    assert.equal(row.tokenNgram.enabled, true);
+    assert.equal(row.tokenNgram.mode, 'shadow');
+    assert.equal(row.tokenNgram.tokenizer, 'lexical-v1');
+    assert.equal(row.tokenNgram.totalTokens, 72);
+    assert.equal(row.tokenNgram.wouldTriggerChecks > 0, true);
+    assert.equal(row.tokenNgram.maxRepeatedRatio >= 0.65, true);
+    assert.equal(row.tokenNgram.maxLongestRepeatedTokens >= 48, true);
+    assert.equal(metrics.totals.degenerationHits, 0);
+    assert.equal(metrics.totals.forcedFinals, 0);
+    assert.equal(metrics.totals.softHits, 0);
+    assert.equal(metrics.totals.hardHits, 0);
+    assert.equal(metrics.totals.estimatedSavedSteps, 0);
+
+    const raw = readFileSync(join(dir, 'events.jsonl'), 'utf8');
+    const entries = raw.trim().split('\n').map(line => JSON.parse(line));
+    const loaded = entries.find(entry => entry.event === 'plugin/loaded');
+    assert.equal(loaded.tokenNgram.enabled, true);
+    assert.equal(loaded.tokenNgram.mode, 'shadow');
+    assert.equal(loaded.tokenNgram.tokenizer, 'lexical-v1');
+    assert.equal(loaded.tokenNgram.channels[0], 'reasoning');
+    assert.equal(loaded.tokenNgram.minRepeatedTokens, 48);
+    const features = entries.filter(entry => entry.event === 'token-ngram/features');
+    assert.equal(features.length > 0, true);
+    assert.equal(features.at(-1).channel, 'reasoning');
+    assert.equal(typeof features.at(-1).repeatedRatio, 'number');
+    assert.equal(typeof features.at(-1).seenTokens, 'number');
+    const warned = entries.find(entry => entry.event === 'token-ngram/would-trigger');
+    assert.equal(warned.enforced, false);
+    assert.equal(warned.late, false);
+    assert.equal(warned.ngramMode, 'shadow');
+    assert.equal(warned.operatingMode, 'auto');
+    assert.equal(warned.wouldTrigger, true);
+    assert.equal(warned.repeatedRatio >= 0.65, true);
+    assert.equal(warned.channel, 'reasoning');
+    assert.equal(entries.some(entry => entry.event === 'degeneration/detected'), false);
+    assert.equal(entries.some(entry => entry.event === 'cancel/requested'), false);
+    assert.equal(entries.some(entry => entry.event === 'followup/queued'), false);
+    assert.equal(raw.includes('possibility'), false, 'feature logs contain counts, never token text');
+    assert.equal(raw.includes('carefully'), false, 'feature logs contain counts, never token text');
+    const closed = entries.find(entry => entry.event === 'turn/closed');
+    assert.equal(closed.tokenNgram.mode, 'shadow');
+    assert.equal(closed.tokenNgram.wouldTriggerChecks > 0, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('explicit token N-gram enforcement cancels, queues bounded recovery and retains hard tool guards', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'think-brake-index-'));
+  try {
+    const ctx = makeHarness();
+    const agent = makeAgent(ctx, 's-token-enforce-live');
+    ctx.agents.get = id => (id === 's-token-enforce-live' ? agent : undefined);
+    apply(ctx, {
+      detector: { enabled: false },
+      tokenNgram: { enabled: true, mode: 'enforce' },
+      metricsDir: join(dir, 'enforce'),
+      logLevel: 'debug',
+    });
+    startTurn(ctx, agent, 1, '请说明一下日常生活中的一些现象，并给出你的看法。'.repeat(5));
+    step(ctx, agent, 1, 1);
+    frame(ctx, agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: LEXICAL_VARIANT } });
+    assert.equal(agent.cancelCalls.length, 1);
+    assert.deepEqual(agent.cancelCalls[0], { kind: 'hook', reason: 'think-brake: degeneration-token-ngram' });
+    assert.equal(agent.followups.length, 1);
+    assert.match(agent.followups[0].content[0].text, /lexical token sequence kept repeating/);
+    endTurn(ctx, agent, 1, { kind: 'aborted', reason: { kind: 'hook', reason: 'think-brake: degeneration-token-ngram' } });
+
+    startTurn(ctx, agent, 2);
+    assert.equal(agent.restrictions.length >= 1, true);
+    assert.deepEqual(agent.restrictions[0], { allow: [] });
+    step(ctx, agent, 2, 1);
+    const denied = guard(ctx, agent, 'str_replace_editor', { command: 'str_replace', path: 'a.js', old_str: 'x', new_str: 'y' });
+    assert.equal(denied.info.code, 'THINK_BRAKE_FINAL_ONLY');
+    frame(ctx, agent, { type: 'chunk', chunk: { type: 'text-delta', text: 'Recovered concise answer using the verified evidence.' } });
+    endTurn(ctx, agent, 2);
+    await ctx.dispose();
+
+    const metrics = JSON.parse(readFileSync(join(dir, 'enforce', 'metrics.json'), 'utf8'));
+    assert.equal(metrics.turns.length, 2);
+    assert.equal(metrics.turns[0].degenerationTriggered, true);
+    assert.equal(metrics.turns[0].degenerationReason, 'degeneration-token-ngram');
+    assert.equal(metrics.turns[0].forcedFinal, false);
+    assert.equal(metrics.turns[0].tokenNgram.wouldTriggerChecks > 0, true);
+    assert.equal(metrics.turns[1].forcedFinal, true);
+    assert.equal(metrics.turns[1].recoveryAttempt, 1);
+    assert.equal(metrics.turns[1].finalOutcome, 'answered');
+    assert.equal(metrics.totals.degenerationHits, 1);
+    assert.equal(metrics.totals.forcedFinals, 1);
+    assert.equal(metrics.totals.finalAnswers, 1);
+    assert.equal(metrics.totals.softHits, 0);
+    assert.equal(metrics.totals.hardHits, 0);
+    assert.equal(metrics.totals.estimatedSavedSteps, 0);
+
+    const entries = readFileSync(join(dir, 'enforce', 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const warned = entries.find(entry => entry.event === 'token-ngram/would-trigger');
+    assert.equal(warned.enforced, true);
+    assert.equal(warned.ngramMode, 'enforce');
+    assert.equal(entries.find(entry => entry.event === 'cancel/requested')?.reason, 'degeneration-token-ngram');
+    const detected = entries.find(entry => entry.event === 'degeneration/detected');
+    assert.equal(detected.source, 'token-ngram');
+    assert.equal(detected.metrics.kind, 'lexical-token-ngram');
+    assert.equal(entries.some(entry => entry.event === 'tool/decision' && entry.allowed === false && entry.code === 'THINK_BRAKE_FINAL_ONLY'), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a natural-language resume message cancels a token N-gram remind latch through real session-event wiring', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'think-brake-index-'));
+  try {
+    const ctx = makeHarness();
+    const agent = makeAgent(ctx, 's-token-natural-live');
+    ctx.agents.get = id => (id === 's-token-natural-live' ? agent : undefined);
+    apply(ctx, {
+      mode: 'remind',
+      detector: { enabled: false },
+      tokenNgram: { enabled: true, mode: 'enforce' },
+      metricsDir: join(dir, 'natural'),
+      logLevel: 'debug',
+    });
+    const initialPrompt = '请说明一下日常生活中的一些现象，并给出你的看法。'.repeat(5);
+    startTurn(ctx, agent, 1, initialPrompt);
+    step(ctx, agent, 1, 1);
+    frame(ctx, agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: LEXICAL_VARIANT } });
+    assert.equal(agent.cancelCalls.length, 0, 'remind mode first records the token N-gram hit without cancelling');
+    assert.equal(agent.followups.length, 0);
+    ctx.emitSync('session/event', sessionOf(agent), { type: 'user/message', data: human('恢复刹车') });
+    assert.equal(agent.cancelCalls.length, 1);
+    assert.deepEqual(agent.cancelCalls[0], { kind: 'hook', reason: 'think-brake: degeneration-token-ngram' });
+    assert.equal(agent.followups.length, 1);
+    assert.match(agent.followups[0].content[0].text, /lexical token sequence kept repeating/);
+    endTurn(ctx, agent, 1, { kind: 'aborted', reason: { kind: 'hook', reason: 'think-brake: degeneration-token-ngram' } });
+    await ctx.dispose();
+
+    const entries = readFileSync(join(dir, 'natural', 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const warned = entries.find(entry => entry.event === 'token-ngram/would-trigger');
+    assert.equal(warned.enforced, false, 'the initial remind-mode detection only warned');
+    assert.equal(warned.operatingMode, 'remind');
+    assert.equal(entries.find(entry => entry.event === 'mode/changed' && entry.mode === 'auto')?.schedulesForceFinal, true);
+    assert.equal(entries.find(entry => entry.event === 'prompt/classified').promptChars, initialPrompt.length);
+    assert.equal(entries.filter(entry => entry.event === 'prompt/classified').length, 1, 'the command phrase is not reclassified as the user task');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
