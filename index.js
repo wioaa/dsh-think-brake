@@ -3,12 +3,17 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { BrakeEngine, buildFinalFollowupMessage, buildDegenerationFollowupMessage, AUTO } from './engine.js';
 import { MetricsStore } from './metrics.js';
+import { EventLogger } from './logger.js';
 
 export const name = 'think-brake';
 export const inject = ['agents', 'commands', 'tools'];
+const LOGGED_COMMAND_VERBS = new Set(['status', 'on', 'auto', 'resume', 'remind', 'remind-only', 'off', 'disable', 'history', 'now', 'stop', 'finish']);
 
 export function apply(ctx, rawConfig = {}) {
-  const engine = new BrakeEngine(rawConfig);
+  let trace = null;
+  const engine = new BrakeEngine(rawConfig, {
+    onEvent: (event, fields, level) => trace?.event(event, fields, level),
+  });
   const config = engine.config;
   const homeDir = config.metricsDir || process.env.DSH_HOME || join(homedir(), '.dsh');
   const store = new MetricsStore({
@@ -18,6 +23,67 @@ export function apply(ctx, rawConfig = {}) {
   });
   const loaded = store.load();
   if (loaded) engine.loadMetrics(loaded);
+  trace = new EventLogger({
+    directory: config.logDir || store.directory,
+    enabled: config.loggingEnabled,
+    level: config.logLevel,
+    maxBytes: config.logMaxBytes,
+    maxFiles: config.logMaxFiles,
+    onError: message => warn(message),
+  });
+  trace.event('plugin/loaded', {
+    version: '0.3.0',
+    mode: config.mode,
+    budgetEnabled: config.budgetEnabled,
+    detector: {
+      enabled: config.detector.enabled,
+      minObserveChars: config.detector.minObserveChars,
+      checkEveryChars: config.detector.checkEveryChars,
+      repeatWindowChars: config.detector.repeatWindowChars,
+      repeatMinChars: config.detector.repeatMinChars,
+      repeatNGramChars: config.detector.repeatNGramChars,
+      repeatMaxUniqueRatio: config.detector.repeatMaxUniqueRatio,
+      repeatMinOccurrences: config.detector.repeatMinOccurrences,
+      repeatCoverageWindowChars: config.detector.repeatCoverageWindowChars,
+      repeatCoverageCheckEveryChars: config.detector.repeatCoverageCheckEveryChars,
+      repeatCoverageMinChars: config.detector.repeatCoverageMinChars,
+      repeatCoverageMinRepeatedRatio: config.detector.repeatCoverageMinRepeatedRatio,
+      repeatCoverageMinOccurrences: config.detector.repeatCoverageMinOccurrences,
+      longRepeatWindowChars: config.detector.longRepeatWindowChars,
+      longRepeatMinMatchChars: config.detector.longRepeatMinMatchChars,
+      whitespaceWindowChars: config.detector.whitespaceWindowChars,
+      whitespaceMinChars: config.detector.whitespaceMinChars,
+      whitespaceMaxNonWhitespaceRatio: config.detector.whitespaceMaxNonWhitespaceRatio,
+      whitespaceMinNewlines: config.detector.whitespaceMinNewlines,
+      whitespaceMinBlankChars: config.detector.whitespaceMinBlankChars,
+      stopMarkerWindowChars: config.detector.stopMarkerWindowChars,
+      stopMarkerCount: config.detector.stopMarkers.size,
+      stopMarkerMinRepeats: config.detector.stopMarkerMinRepeats,
+      stopMarkerContinueChars: config.detector.stopMarkerContinueChars,
+      maxRecoveryAttempts: config.detector.maxRecoveryAttempts,
+    },
+    recovery: {
+      finalTimeoutMs: config.finalTimeoutMs,
+      finalMaxTokens: config.finalMaxTokens,
+      finalMaxSteps: config.finalMaxSteps,
+      finalFollowupWaitMs: config.finalFollowupWaitMs,
+    },
+    logging: {
+      enabled: config.loggingEnabled,
+      level: config.logLevel,
+      maxBytes: config.logMaxBytes,
+      maxFiles: config.logMaxFiles,
+    },
+    tools: {
+      readOnly: config.readOnlyTools.size,
+      write: config.writeTools.size,
+      shell: config.shellTools.size,
+    },
+    injectSteeringMessages: config.injectSteeringMessages,
+    metricsFile: store.filePath,
+    logFile: trace.filePath,
+    restoredTurns: engine.history.length,
+  });
 
   const fibers = new Map();
   const finalRestrictions = new Map();
@@ -40,6 +106,7 @@ export function apply(ctx, rawConfig = {}) {
       store.save(engine.exportMetrics(now));
       dirty = false;
       lastPersistError = '';
+      trace?.event('metrics/persisted', { path: store.filePath, turns: engine.totals.turns, bytes: Buffer.byteLength(JSON.stringify(engine.exportMetrics(now))) });
       return true;
     } catch (error) {
       const rendered = String(error?.message ?? error);
@@ -47,6 +114,7 @@ export function apply(ctx, rawConfig = {}) {
         lastPersistError = rendered;
         warn(`could not write metrics to ${store.filePath}`, error);
       }
+      trace?.event('metrics/persist-failed', { path: store.filePath, code: error?.code ?? 'ERROR', message: rendered.slice(0, 240) }, 'error');
       return false;
     }
   }
@@ -54,58 +122,83 @@ export function apply(ctx, rawConfig = {}) {
   function getTimerRecord(agent) {
     let record = timerRecords.get(agent);
     if (!record) {
-      record = { attempt: null, turnHard: null, final: null };
+      record = { sessionId: agent.session?.id, attempt: null, turnHard: null, final: null };
       timerRecords.set(agent, record);
     }
     return record;
   }
 
-  function clearAttemptTimer(record) {
-    if (record.attempt) clearTimeout(record.attempt.handle);
+  function clearAttemptTimer(record, reason = 'cleared') {
+    if (record.attempt) {
+      clearTimeout(record.attempt.handle);
+      trace?.event('timer/cleared', { timer: 'attempt', sessionId: record.sessionId, turn: record.attempt.turn, attemptId: record.attempt.id, reason });
+    }
     record.attempt = null;
   }
 
-  function clearTurnHardTimer(record) {
-    if (record.turnHard) clearTimeout(record.turnHard.handle);
+  function clearTurnHardTimer(record, reason = 'cleared') {
+    if (record.turnHard) {
+      clearTimeout(record.turnHard.handle);
+      trace?.event('timer/cleared', { timer: 'turn-hard', sessionId: record.sessionId, turn: record.turnHard.turn, reason });
+    }
     record.turnHard = null;
   }
 
-  function clearFinalTimer(record) {
-    if (record.final) clearTimeout(record.final.handle);
+  function clearFinalTimer(record, reason = 'cleared') {
+    if (record.final) {
+      clearTimeout(record.final.handle);
+      trace?.event('timer/cleared', { timer: 'final-deadline', sessionId: record.sessionId, turn: record.final.turn, reason });
+    }
     record.final = null;
   }
 
-  function clearAgentTimers(agent) {
+  function clearAgentTimers(agent, reason = 'agent-cleanup') {
     const record = timerRecords.get(agent);
     if (!record) return;
-    clearAttemptTimer(record);
-    clearTurnHardTimer(record);
-    clearFinalTimer(record);
+    clearAttemptTimer(record, reason);
+    clearTurnHardTimer(record, reason);
+    clearFinalTimer(record, reason);
   }
 
   function flushEffects(agent) {
-    for (const effect of engine.drainingEffects(agent)) {
+    const effects = engine.drainingEffects(agent);
+    if (effects.length > 0) {
+      trace?.event('steering/flushed', { sessionId: agent.session?.id, turn: effects[0].turn, count: effects.length }, 'debug');
+    }
+    for (const effect of effects) {
       if (effect.type !== 'injectSteering' || disposed) continue;
       try {
         const label = effect.level === 'hard' ? 'Think Brake hard-budget steering' : 'Think Brake soft-budget steering';
         agent.inject(makeNotice(effect.text, label));
+        trace?.event('steering/injected', { sessionId: agent.session?.id, turn: effect.turn, level: effect.level, textChars: effect.text.length });
       } catch (error) {
         warn('could not inject steering message', error);
+        trace?.event('steering/inject-failed', { sessionId: agent.session?.id, turn: effect.turn, level: effect.level, message: String(error?.message ?? error).slice(0, 240) }, 'error');
       }
     }
   }
 
   function forceFinal(agent, request) {
     if (disposed) return false;
+    const sessionId = agent.session?.id;
     const begun = engine.beginForcedFinal(agent, request.reason, request.detail, Date.now());
-    if (!begun) return false;
-    clearAgentTimers(agent);
+    if (!begun) {
+      trace?.event('forced-final/ignored', { sessionId, reason: request.reason }, 'debug');
+      return false;
+    }
+    const discarded = engine.drainingEffects(agent);
+    if (discarded.length > 0) {
+      trace?.event('steering/discarded', { sessionId, turn: begun.turn, count: discarded.length, reason: 'forced-final' }, 'debug');
+    }
+    clearAgentTimers(agent, 'forced-final');
     liftFinalRestriction(agent);
+    trace?.event('cancel/requested', { sessionId, turn: begun.turn, reason: request.reason, code: `think-brake: ${request.reason}` });
     try {
       agent.cancel({ kind: 'hook', reason: `think-brake: ${request.reason}` });
     } catch (error) {
       engine.abortForcedFinal(agent);
       warn('could not cancel over-budget request', error);
+      trace?.event('cancel/failed', { sessionId, turn: begun.turn, reason: request.reason, message: String(error?.message ?? error).slice(0, 240) }, 'error');
       return false;
     }
     if (begun.followup !== false) {
@@ -121,26 +214,38 @@ export function apply(ctx, rawConfig = {}) {
         const summary = degeneration ? 'Think Brake stopped degenerate output and queued a bounded recovery answer' : 'Think Brake forced a bounded final answer';
         agent.followup(makeNotice(text, summary));
         engine.onFinalFollowupSent(agent, Date.now());
+        trace?.event('followup/queued', { sessionId, turn: begun.turn, reason: request.reason, recoveryAttempt: begun.recoveryAttempt, textChars: text.length, recoveryAnswer: degeneration });
       } catch (error) {
         engine.abortForcedFinal(agent);
         warn('could not queue the forced final turn', error);
+        trace?.event('followup/failed', { sessionId, turn: begun.turn, reason: request.reason, recoveryAttempt: begun.recoveryAttempt, message: String(error?.message ?? error).slice(0, 240) }, 'error');
       }
+    } else {
+      trace?.event('followup/suppressed', { sessionId, turn: begun.turn, reason: request.reason, recoveryAttempt: begun.recoveryAttempt, maxAttempts: config.detector.maxRecoveryAttempts }, 'warn');
     }
     syncTimers(agent);
     return true;
   }
 
   function processResult(agent, result) {
-    if (!result) return;
+    if (result?.forceFinal) {
+      forceFinal(agent, result.forceFinal);
+      return;
+    }
     flushEffects(agent);
-    if (result.forceFinal) forceFinal(agent, result.forceFinal);
   }
 
   function liftFinalRestriction(agent) {
     const lift = finalRestrictions.get(agent);
     if (!lift) return;
     finalRestrictions.delete(agent);
-    try { lift(); } catch (error) { warn('could not restore tools after the final turn', error); }
+    try {
+      lift();
+      trace?.event('restriction/lifted', { sessionId: agent.session?.id });
+    } catch (error) {
+      warn('could not restore tools after the final turn', error);
+      trace?.event('restriction/lift-failed', { sessionId: agent.session?.id, message: String(error?.message ?? error).slice(0, 240) }, 'error');
+    }
   }
 
   function syncFinalRestriction(agent) {
@@ -154,8 +259,16 @@ export function apply(ctx, rawConfig = {}) {
     try {
       const lift = agent.ctx.tools.restrict({ allow: [] });
       if (typeof lift === 'function') finalRestrictions.set(agent, lift);
+      trace?.event('restriction/applied', {
+        sessionId: agent.session?.id,
+        turn: turn.turn,
+        requestedTools: 0,
+        liftRegistered: typeof lift === 'function',
+        note: 'PTC run_code may stay advertised; guard denies execution',
+      });
     } catch (error) {
       warn('could not hide tools for the final turn; the tool guard remains active', error);
+      trace?.event('restriction/failed', { sessionId: agent.session?.id, turn: turn.turn, message: String(error?.message ?? error).slice(0, 240) }, 'error');
     }
   }
 
@@ -169,19 +282,22 @@ export function apply(ctx, rawConfig = {}) {
     const attempt = turn?.attempt;
     if (!config.budgetEnabled || !attempt || attempt.timedOut || turn.forcedFinal || turn.requestCutoffRequested
       || mode !== AUTO || config.requestTimeoutMs <= 0) {
-      clearAttemptTimer(record);
+      clearAttemptTimer(record, 'not-needed');
     } else if (!record.attempt || record.attempt.id !== attempt.attemptId) {
-      clearAttemptTimer(record);
+      clearAttemptTimer(record, 'reschedule');
       const attemptId = attempt.attemptId;
-      const delay = Math.max(0, attempt.startedAt + config.requestTimeoutMs - now);
+      const due = attempt.startedAt + config.requestTimeoutMs;
+      const delay = Math.max(0, due - now);
       const handle = setTimeout(() => {
         const current = timerRecords.get(agent);
         if (current?.attempt?.id === attemptId) current.attempt = null;
+        trace?.event('timer/fired', { timer: 'attempt', sessionId: agent.session?.id, turn: turn.turn, attemptId, lateMs: Math.max(0, Date.now() - due) });
         if (disposed) return;
         processResult(agent, engine.onAttemptTimeout(agent, attemptId, Date.now()));
         syncTimers(agent);
       }, delay);
-      record.attempt = { id: attemptId, handle };
+      record.attempt = { id: attemptId, handle, turn: turn.turn };
+      trace?.event('timer/armed', { timer: 'attempt', sessionId: agent.session?.id, turn: turn.turn, attemptId, delayMs: delay, dueAt: new Date(due).toISOString() });
     }
 
     const limits = turn && !turn.forcedFinal ? engine.effectiveLimits(turn) : null;
@@ -190,43 +306,52 @@ export function apply(ctx, rawConfig = {}) {
       ? turn.startedAt + limits.hardTurnMs
       : null;
     if (hardDue === null) {
-      clearTurnHardTimer(record);
+      clearTurnHardTimer(record, 'not-needed');
     } else if (!record.turnHard || record.turnHard.turn !== turn.turn || record.turnHard.due !== hardDue) {
-      clearTurnHardTimer(record);
+      clearTurnHardTimer(record, 'reschedule');
       const turnNumber = turn.turn;
       const delay = Math.max(0, hardDue - now);
       const handle = setTimeout(() => {
         const current = timerRecords.get(agent);
         if (current?.turnHard?.turn === turnNumber) current.turnHard = null;
+        trace?.event('timer/fired', { timer: 'turn-hard', sessionId: agent.session?.id, turn: turnNumber, lateMs: Math.max(0, Date.now() - hardDue) });
         if (disposed) return;
         const result = engine.onTurnHardTimeout(agent, turnNumber, Date.now());
         if (result) processResult(agent, result);
         syncTimers(agent);
       }, delay);
       record.turnHard = { turn: turnNumber, due: hardDue, handle };
+      trace?.event('timer/armed', { timer: 'turn-hard', sessionId: agent.session?.id, turn: turnNumber, delayMs: delay, dueAt: new Date(hardDue).toISOString() });
     }
 
-    const needsFinalDeadline = turn && turn.startedAsFinal && turn.forcedFinal && !turn.finalTimedOut;
+    const needsFinalDeadline = turn && turn.startedAsFinal && turn.forcedFinal && !turn.finalTimedOut && !turn.cancelRequested;
     if (!needsFinalDeadline) {
-      clearFinalTimer(record);
+      clearFinalTimer(record, turn?.cancelRequested ? 'turn-cancelled' : 'not-needed');
     } else if (!record.final || record.final.turn !== turn.turn) {
-      clearFinalTimer(record);
+      clearFinalTimer(record, 'reschedule');
       const turnNumber = turn.turn;
-      const delay = Math.max(0, turn.startedAt + config.finalTimeoutMs - now);
+      const due = turn.startedAt + config.finalTimeoutMs;
+      const delay = Math.max(0, due - now);
       const handle = setTimeout(() => {
         const current = timerRecords.get(agent);
         if (current?.final?.turn === turnNumber) current.final = null;
+        const firedAt = Date.now();
+        trace?.event('timer/fired', { timer: 'final-deadline', sessionId: agent.session?.id, turn: turnNumber, lateMs: Math.max(0, firedAt - due) });
         if (disposed) return;
-        if (engine.onFinalTimeout(agent, turnNumber, Date.now())) {
+        const handled = engine.onFinalTimeout(agent, turnNumber, firedAt);
+        if (handled) {
+          trace?.event('cancel/requested', { sessionId: agent.session?.id, turn: turnNumber, reason: 'final-timeout', code: 'think-brake: final-timeout' });
           try {
             agent.cancel({ kind: 'hook', reason: 'think-brake: final-timeout' });
           } catch (error) {
             warn('could not cancel a timed-out final answer', error);
+            trace?.event('cancel/failed', { sessionId: agent.session?.id, turn: turnNumber, reason: 'final-timeout', message: String(error?.message ?? error).slice(0, 240) }, 'error');
           }
         }
         syncTimers(agent);
       }, delay);
       record.final = { turn: turnNumber, handle };
+      trace?.event('timer/armed', { timer: 'final-deadline', sessionId: agent.session?.id, turn: turnNumber, delayMs: delay, dueAt: new Date(due).toISOString() });
     }
   }
 
@@ -245,13 +370,16 @@ export function apply(ctx, rawConfig = {}) {
         });
       });
       fibers.set(agent, fiber);
+      trace?.event('agent/installed', { sessionId: agent.session?.id, knownAgents: knownAgents.size, systemPrompt: true });
     } catch (error) {
       warn(`could not attach system prompt section for session ${agent.session?.id ?? 'unknown'}`, error);
+      trace?.event('agent/install-failed', { sessionId: agent.session?.id, message: String(error?.message ?? error).slice(0, 240) }, 'error');
     }
   }
 
   function releaseAgent(agent, disposeFiber) {
-    clearAgentTimers(agent);
+    trace?.event('agent/releasing', { sessionId: agent.session?.id, disposeFiber });
+    clearAgentTimers(agent, 'agent-release');
     liftFinalRestriction(agent);
     engine.disposeAgent(agent, Date.now());
     timerRecords.delete(agent);
@@ -269,14 +397,19 @@ export function apply(ctx, rawConfig = {}) {
   async function commandHandler(invocation) {
     const agent = invocation.agent;
     const now = Date.now();
+    const token = String(invocation.rawInput ?? '').trim().toLowerCase().split(/\s+/u)[0] || 'status';
+    const verb = LOGGED_COMMAND_VERBS.has(token) ? token : 'other';
     const result = engine.parseCommand(agent, invocation.rawInput, now);
-    flushEffects(agent);
     if (result.forceFinal) {
       if (!forceFinal(agent, result.forceFinal)) {
+        trace?.event('command/completed', { sessionId: agent.session?.id, verb, ok: false, reason: 'force-final-rejected' }, 'warn');
         return { kind: 'error', text: '无法启动强制终答：回合可能已经结束或正在结束。' };
       }
+    } else {
+      flushEffects(agent);
     }
     syncTimers(agent);
+    trace?.event('command/completed', { sessionId: agent.session?.id, verb, ok: result.ok !== false, mode: result.mode ?? engine.modeOf(agent), requestedForceFinal: Boolean(result.forceFinal) });
     if (result.ok === false) return { kind: 'error', text: result.text };
     return { kind: 'success', text: result.text };
   }
@@ -301,6 +434,7 @@ export function apply(ctx, rawConfig = {}) {
       return denial;
     } catch (error) {
       warn('tool guard failed open', error);
+      trace?.event('guard/failed-open', { sessionId: exec.agent?.session?.id, toolName: String(exec?.name ?? ''), message: String(error?.message ?? error).slice(0, 240) }, 'error');
       return undefined;
     }
   }), 'think-brake tool guard');
@@ -310,14 +444,17 @@ export function apply(ctx, rawConfig = {}) {
     const cap = engine.maxTokensForRequest(payload.agent);
     if (cap === undefined || !base || typeof base !== 'object') return base;
     const requested = base.maxTokens;
+    const maxTokens = typeof requested === 'number' ? Math.min(requested, cap) : cap;
+    trace?.event('request/tokens-capped', { sessionId: payload.agent?.session?.id, turn: payload.turn ?? null, requested: typeof requested === 'number' ? requested : null, cappedTo: maxTokens, cap }, 'debug');
     return {
       ...base,
-      maxTokens: typeof requested === 'number' ? Math.min(requested, cap) : cap,
+      maxTokens,
     };
   });
 
   ctx.on('agent/pre-step', async (payload, next) => {
     if (engine.shouldRejectPreStep(payload.agent, payload.turn, Date.now())) {
+      trace?.event('pre-step/rejected', { sessionId: payload.agent?.session?.id, turn: payload.turn }, 'warn');
       return { kind: 'reject' };
     }
     return next();
@@ -326,6 +463,21 @@ export function apply(ctx, rawConfig = {}) {
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {
     if (disposed || !agent) return;
     const result = engine.onAssistantFrame(agent, frame, Date.now());
+    if (frame) {
+      const turn = engine.getTurn(agent);
+      trace?.event('stream/frame', {
+        sessionId: agent.session?.id,
+        frameType: frame.type ?? null,
+        chunkType: frame.chunk?.type ?? null,
+        textChars: typeof frame.chunk?.text === 'string' ? frame.chunk.text.length : 0,
+        turn: turn?.turn ?? frame.turn ?? null,
+        step: frame.step ?? null,
+        detectorHit: turn?.degenerationTriggered === true,
+        degenerationReason: turn?.degenerationTriggered ? turn.degenerationReason : null,
+        forceFinal: Boolean(result?.forceFinal),
+        forceFinalReason: result?.forceFinal?.reason ?? null,
+      }, 'debug');
+    }
     processResult(agent, result);
     syncTimers(agent);
   });
@@ -336,6 +488,7 @@ export function apply(ctx, rawConfig = {}) {
     if (!agent) return;
     if (!fibers.has(agent)) installAgent(agent);
     const now = Date.now();
+    trace?.event('session/event', { sessionId: session.id, type: event?.type ?? null, turn: event?.data?.turn ?? null, step: event?.data?.step ?? null, reasonKind: event?.reason?.kind ?? null }, 'debug');
     engine.onSessionEvent(agent, event, now);
     flushEffects(agent);
     syncFinalRestriction(agent);
@@ -369,7 +522,7 @@ export function apply(ctx, rawConfig = {}) {
     let hadActiveTurn = false;
     for (const agent of [...knownAgents]) {
       hadActiveTurn ||= Boolean(engine.getTurn(agent));
-      clearAgentTimers(agent);
+      clearAgentTimers(agent, 'plugin-dispose');
       liftFinalRestriction(agent);
       engine.disposeAgent(agent, now);
     }
@@ -379,6 +532,7 @@ export function apply(ctx, rawConfig = {}) {
     }
     fibers.clear();
     timerRecords.clear();
+    trace?.event('plugin/disposing', { activeAgents: knownAgents.size, hadActiveTurn, dirty, turns: engine.totals.turns });
     knownAgents.clear();
     if (dirty || hadActiveTurn) {
       dirty = true;

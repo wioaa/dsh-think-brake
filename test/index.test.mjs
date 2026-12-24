@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply, name, inject } from '../index.js';
@@ -483,6 +483,261 @@ test('default auto detects degenerate output, cancels it, withdraws tools and qu
     assert.equal(saved.totals.degenerationHits, 1);
     await ctx.dispose();
     assert.deepEqual(ctx.logger.warnings, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a degenerate recovery turn never lets its old final deadline cancel the next recovery notice', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'think-brake-index-'));
+  try {
+    const ctx = makeHarness();
+    const agent = makeAgent(ctx, 's-recovery-deadline');
+    agent.inbox = [];
+    const enqueue = agent.followup;
+    agent.followup = message => {
+      agent.inbox.push(message);
+      enqueue(message);
+    };
+    agent.cancel = cause => {
+      agent.cancelCalls.push(cause);
+      agent.inbox = [];
+    };
+    ctx.agents.get = id => (id === 's-recovery-deadline' ? agent : undefined);
+    apply(ctx, { metricsDir: dir, finalTimeoutMs: 35 });
+    const repeated = 'I should inspect every possibility before answering. '.repeat(50);
+
+    startTurn(ctx, agent, 1, '请说明一下日常生活中的一些现象，并给出你的看法。'.repeat(5));
+    step(ctx, agent, 1, 1);
+    frame(ctx, agent, { type: 'start', attemptId: 'r1', turn: 1, step: 1 });
+    frame(ctx, agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: repeated } });
+    assert.equal(agent.cancelCalls.length, 1);
+    assert.equal(agent.inbox.length, 1, 'first recovery notice queued');
+    endTurn(ctx, agent, 1, { kind: 'aborted', reason: { kind: 'hook', reason: 'think-brake: degeneration-repetition' } });
+
+    agent.inbox.length = 0;
+    startTurn(ctx, agent, 2);
+    step(ctx, agent, 2, 1);
+    frame(ctx, agent, { type: 'start', attemptId: 'r2', turn: 2, step: 1 });
+    frame(ctx, agent, { type: 'chunk', chunk: { type: 'text-delta', text: repeated } });
+    assert.equal(agent.cancelCalls.length, 2, 'recovery turn degenerates and is cancelled');
+    assert.equal(agent.followups.length, 2, 'second recovery notice queued');
+    assert.equal(agent.inbox.length, 1, 'second recovery notice is pending');
+    await wait(75);
+    assert.equal(agent.cancelCalls.length, 2, 'stale deadline must not cancel again');
+    assert.equal(agent.inbox.length, 1, 'stale deadline must not clear the queued recovery notice');
+    endTurn(ctx, agent, 2, { kind: 'aborted', reason: { kind: 'hook', reason: 'think-brake: degeneration-repetition' } });
+    await wait(30);
+    assert.equal(agent.cancelCalls.length, 2);
+    assert.equal(agent.inbox.length, 1);
+    assert.equal(ctx.logger.warnings.length, 0);
+    await ctx.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('switching a latched remind turn to auto through the command cancels and queues one recovery', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'think-brake-index-'));
+  try {
+    const ctx = makeHarness();
+    const agent = makeAgent(ctx, 's-remind-auto');
+    ctx.agents.get = id => (id === 's-remind-auto' ? agent : undefined);
+    apply(ctx, { metricsDir: dir, mode: 'remind' });
+    const handler = ctx.commands.definitions.get('think').handler;
+    const repeated = 'I should inspect every possibility before answering. '.repeat(50);
+
+    startTurn(ctx, agent, 1, '请说明一下日常生活中的一些现象，并给出你的看法。'.repeat(5));
+    step(ctx, agent, 1, 1);
+    frame(ctx, agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: repeated } });
+    assert.equal(agent.cancelCalls.length, 0);
+    assert.equal(agent.followups.length, 0);
+    const switched = await handler({ agent, rawInput: 'auto' });
+    assert.equal(switched.kind, 'success');
+    assert.equal(agent.cancelCalls.length, 1);
+    assert.deepEqual(agent.cancelCalls[0], { kind: 'hook', reason: 'think-brake: degeneration-repetition' });
+    assert.equal(agent.followups.length, 1);
+    assert.match(agent.followups[0].content[0].text, /kept repeating the same content/);
+    const repeatedCommand = await handler({ agent, rawInput: 'auto' });
+    assert.equal(repeatedCommand.kind, 'success');
+    assert.equal(agent.cancelCalls.length, 1);
+    assert.equal(agent.followups.length, 1);
+    assert.equal(ctx.logger.warnings.length, 0);
+    await ctx.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('budget and degeneration steering effects are injected immediately while the turn is still active', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'think-brake-index-'));
+  try {
+    const budgetCtx = makeHarness();
+    const budgetAgent = makeAgent(budgetCtx, 's-immediate-budget');
+    budgetCtx.agents.get = id => (id === 's-immediate-budget' ? budgetAgent : undefined);
+    apply(budgetCtx, { budgetEnabled: true, detector: { enabled: false }, injectSteeringMessages: true, logLevel: 'debug', metricsDir: join(dir, 'budget') });
+    startTurn(budgetCtx, budgetAgent, 1, '请说明一下日常生活中的一些现象，并给出你的看法。'.repeat(5));
+    step(budgetCtx, budgetAgent, 1, 1);
+    frame(budgetCtx, budgetAgent, { type: 'start', attemptId: 'budget-1', turn: 1, step: 1 });
+    for (let i = 0; i < 5; i += 1) {
+      frame(budgetCtx, budgetAgent, { type: 'chunk', turn: 1, step: 1, chunk: { type: 'reasoning-delta', text: '思'.repeat(1000) } });
+    }
+    assert.equal(budgetAgent.injected.length, 1, 'soft-budget steering is visible on the triggering frame');
+    assert.match(budgetAgent.injected[0].content[0].text, /soft budget reached/);
+    endTurn(budgetCtx, budgetAgent, 1);
+    assert.equal(budgetAgent.injected.length, 1, 'closing the turn must not deliver a delayed notice');
+    await budgetCtx.dispose();
+    const budgetEvents = readFileSync(join(dir, 'budget', 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(budgetEvents.find(entry => entry.event === 'steering/flushed')?.count, 1);
+    assert.equal(budgetEvents.find(entry => entry.event === 'steering/injected')?.sessionId, 's-immediate-budget');
+
+    const remindCtx = makeHarness();
+    const remindAgent = makeAgent(remindCtx, 's-immediate-remind');
+    remindCtx.agents.get = id => (id === 's-immediate-remind' ? remindAgent : undefined);
+    apply(remindCtx, { mode: 'remind', injectSteeringMessages: true, logLevel: 'debug', metricsDir: join(dir, 'remind') });
+    startTurn(remindCtx, remindAgent, 1, '请说明一下日常生活中的一些现象，并给出你的看法。'.repeat(5));
+    step(remindCtx, remindAgent, 1, 1);
+    frame(remindCtx, remindAgent, { type: 'chunk', turn: 1, step: 1, chunk: { type: 'reasoning-delta', text: 'I should inspect every possibility before answering. '.repeat(50) } });
+    assert.equal(remindAgent.injected.length, 1, 'remind steering is visible on the detection frame');
+    assert.match(remindAgent.injected[0].content[0].text, /degenerate output detected/);
+    assert.equal(remindAgent.cancelCalls.length, 0);
+    endTurn(remindCtx, remindAgent, 1);
+    assert.equal(remindAgent.injected.length, 1);
+    await remindCtx.dispose();
+    const remindEvents = readFileSync(join(dir, 'remind', 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(remindEvents.find(entry => entry.event === 'steering/flushed')?.turn, 1);
+    assert.equal(remindEvents.find(entry => entry.event === 'steering/injected')?.sessionId, 's-immediate-remind');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('visible stop markers cut but the same stop words in reasoning allow tool calls to continue', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'think-brake-index-'));
+  try {
+    const reasoningCtx = makeHarness();
+    const reasoningAgent = makeAgent(reasoningCtx, 's-reasoning-markers');
+    reasoningCtx.agents.get = id => (id === 's-reasoning-markers' ? reasoningAgent : undefined);
+    apply(reasoningCtx, { metricsDir: dir });
+    startTurn(reasoningCtx, reasoningAgent, 1, '请核对终止词检测并修改对应实现。'.repeat(5));
+    step(reasoningCtx, reasoningAgent, 1, 1);
+    frame(reasoningCtx, reasoningAgent, { type: 'start', attemptId: 'dev-1', turn: 1, step: 1 });
+    const continuation = Array.from({ length: 5 }, (_, i) => `Next step ${i}: edit the validator variant ${String.fromCharCode(0x4e00 + i * 733)} and rerun the focused regression suite in directory ${i * 19}.`).join(' ');
+    const development = `I will compare the final branches.\nfinal\n${continuation}`;
+    frame(reasoningCtx, reasoningAgent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: development } });
+    assert.equal(reasoningAgent.cancelCalls.length, 0);
+    assert.equal(reasoningAgent.followups.length, 0);
+    const edit = guard(reasoningCtx, reasoningAgent, 'str_replace_editor', { command: 'str_replace', path: 'a.js', old_str: 'x', new_str: 'y' });
+    assert.equal(edit, undefined, 'normal edit tool stays available after reasoning cites final');
+    assert.equal(reasoningCtx.guards[0]({ agent: reasoningAgent, name: 'run_code', arguments: { code: 'x' }, callId: 'ptc-check' }), undefined);
+    await reasoningCtx.dispose();
+
+    const visibleCtx = makeHarness();
+    const visibleAgent = makeAgent(visibleCtx, 's-visible-markers');
+    visibleCtx.agents.get = id => (id === 's-visible-markers' ? visibleAgent : undefined);
+    apply(visibleCtx, { metricsDir: join(dir, 'visible') });
+    startTurn(visibleCtx, visibleAgent, 1, '请核对终止词检测并修改对应实现。'.repeat(5));
+    step(visibleCtx, visibleAgent, 1, 1);
+    frame(visibleCtx, visibleAgent, { type: 'chunk', chunk: { type: 'text-delta', text: development } });
+    assert.equal(visibleAgent.cancelCalls.length, 1);
+    assert.equal(visibleAgent.followups.length, 1);
+    const denied = guard(visibleCtx, visibleAgent, 'edit', { path: 'a.js' });
+    assert.equal(denied.info.code, 'THINK_BRAKE_FINAL_ONLY');
+    await visibleCtx.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('structured operational log captures a full recovery chain without leaking prompt or model text', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'think-brake-index-'));
+  try {
+    const ctx = makeHarness();
+    const agent = makeAgent(ctx, 's-audit-log');
+    ctx.agents.get = id => (id === 's-audit-log' ? agent : undefined);
+    const logDir = join(dir, 'logs');
+    apply(ctx, { metricsDir: dir, logDir, logLevel: 'debug', logMaxBytes: 512 * 1024, logMaxFiles: 2 });
+    const promptSecret = 'PRIVATE-PROMPT-MARKER';
+    const outputSecret = 'SENSITIVE-MODEL-OUTPUT';
+    const commandSecret = 'PRIVATE-COMMAND-SUFFIX';
+    startTurn(ctx, agent, 1, `${promptSecret} 请说明一下日常生活中的一些现象，并给出你的看法。`.repeat(3));
+    step(ctx, agent, 1, 1);
+    frame(ctx, agent, { type: 'start', attemptId: 'audit-1', turn: 1, step: 1 });
+    const rejectedCommand = await ctx.commands.definitions.get('think').handler({ agent, rawInput: `${commandSecret} extra` });
+    assert.equal(rejectedCommand.kind, 'error');
+    frame(ctx, agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: `${outputSecret} should inspect every possibility before answering. `.repeat(20) } });
+    assert.equal(agent.cancelCalls.length, 1);
+    endTurn(ctx, agent, 1, { kind: 'aborted', reason: { kind: 'hook', reason: 'think-brake: degeneration-repetition' } });
+    startTurn(ctx, agent, 2);
+    step(ctx, agent, 2, 1);
+    frame(ctx, agent, { type: 'start', attemptId: 'audit-2', turn: 2, step: 1 });
+    frame(ctx, agent, { type: 'chunk', chunk: { type: 'text-delta', text: `${outputSecret} concise recovered answer` } });
+    endTurn(ctx, agent, 2);
+    await ctx.dispose();
+
+    const path = join(logDir, 'events.jsonl');
+    assert.equal(existsSync(path), true);
+    const raw = readFileSync(path, 'utf8');
+    assert.equal(raw.includes(promptSecret), false, 'prompt text is never logged');
+    assert.equal(raw.includes(outputSecret), false, 'model output text is never logged');
+    assert.equal(raw.includes(commandSecret), false, 'unrecognized command arguments are never logged');
+    const entries = raw.trim().split('\n').map(line => JSON.parse(line));
+    assert.ok(entries.every((entry, index) => entry.seq === index + 1 && typeof entry.ts === 'string' && typeof entry.event === 'string'));
+    const names = new Set(entries.map(entry => entry.event));
+    for (const required of ['plugin/loaded', 'turn/started', 'stream/frame', 'degeneration/detected', 'forced-final/began', 'cancel/requested', 'followup/queued', 'timer/armed', 'restriction/applied', 'metrics/persisted', 'turn/closed', 'plugin/disposing']) {
+      assert.equal(names.has(required), true, `missing ${required}`);
+    }
+    const detected = entries.find(entry => entry.event === 'degeneration/detected');
+    assert.equal(detected.sessionId, 's-audit-log');
+    assert.equal(detected.turn, 1);
+    assert.equal(detected.channel, 'reasoning');
+    assert.equal(detected.reason, 'degeneration-repetition');
+
+    const commandEntry = entries.find(entry => entry.event === 'command/completed');
+    assert.equal(commandEntry.verb, 'other', 'unknown command tokens are replaced with a fixed label');
+    assert.equal(commandEntry.ok, false);
+    const detectedFrame = entries.find(entry => entry.event === 'stream/frame' && entry.detectorHit === true);
+    assert.equal(detectedFrame.sessionId, 's-audit-log');
+    assert.equal(detectedFrame.turn, 1);
+    assert.equal(detectedFrame.forceFinal, true);
+    assert.equal(detectedFrame.forceFinalReason, 'degeneration-repetition');
+    const recoveredFrame = entries.find(entry => entry.event === 'stream/frame' && entry.turn === 2 && entry.chunkType === 'text-delta');
+    assert.equal(recoveredFrame.detectorHit, false);
+    assert.equal(recoveredFrame.forceFinal, false);
+    const loaded = entries.find(entry => entry.event === 'plugin/loaded');
+    assert.equal(loaded.version, '0.3.0');
+    assert.equal(loaded.detector.repeatCoverageMinOccurrences, 3);
+    assert.equal(loaded.detector.maxRecoveryAttempts, 2);
+    assert.equal(loaded.recovery.finalMaxTokens, 4096);
+    assert.equal(loaded.logging.level, 'debug');
+    assert.equal(loaded.logging.maxFiles, 2);
+    assert.ok(loaded.tools.readOnly > 0);
+    assert.equal(loaded.sessionId, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unwritable structured log location is fail-open and does not prevent recovery', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'think-brake-index-'));
+  try {
+    const blocker = join(dir, 'blocked-log-path');
+    writeFileSync(blocker, 'not a directory');
+    const ctx = makeHarness();
+    const agent = makeAgent(ctx, 's-log-failure');
+    ctx.agents.get = id => (id === 's-log-failure' ? agent : undefined);
+    apply(ctx, { metricsDir: join(dir, 'metrics'), logDir: blocker });
+    startTurn(ctx, agent, 1, '请说明一下日常生活中的一些现象，并给出你的看法。'.repeat(5));
+    step(ctx, agent, 1, 1);
+    frame(ctx, agent, { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'I should inspect every possibility before answering. '.repeat(50) } });
+    assert.equal(agent.cancelCalls.length, 1);
+    assert.equal(agent.followups.length, 1);
+    assert.equal(ctx.logger.warnings.length, 1, 'repeated log failures are warned once within the throttle window');
+    assert.match(ctx.logger.warnings[0], /could not write structured log/);
+    endTurn(ctx, agent, 1, { kind: 'aborted', reason: { kind: 'hook', reason: 'think-brake: degeneration-repetition' } });
+    await ctx.dispose();
+    const metrics = JSON.parse(readFileSync(join(dir, 'metrics', 'metrics.json'), 'utf8'));
+    assert.equal(metrics.turns[0].degenerationTriggered, true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
