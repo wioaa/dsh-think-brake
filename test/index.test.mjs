@@ -705,7 +705,7 @@ test('structured operational log captures a full recovery chain without leaking 
     assert.equal(recoveredFrame.detectorHit, false);
     assert.equal(recoveredFrame.forceFinal, false);
     const loaded = entries.find(entry => entry.event === 'plugin/loaded');
-    assert.equal(loaded.version, '0.4.0');
+    assert.equal(loaded.version, '0.5.1');
     assert.equal(loaded.detector.repeatCoverageMinOccurrences, 3);
     assert.equal(loaded.detector.maxRecoveryAttempts, 2);
     assert.equal(loaded.recovery.finalMaxTokens, 4096);
