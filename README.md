@@ -91,9 +91,9 @@ dsh plugin --profile desktop add link:<path-to-dsh-think-brake>
 
 运行时卡片通过宿主 RPC 读取只读快照：已配置模式、累计回合 `turns`、退化命中 `degenerationHits`、强制终止 `forcedFinals`、最终回答完成 `finalAnswers`、拦截 `blocks`；若显示 `estimatedSavedSteps`，它只是按旧预算步数差得到的粗略估算，不代表真实节省的调用、费用或模型 token。快照不返回工具名单、日志/指标目录、原始配置对象或历史正文。
 
-宿主 RPC 注册在受保护的 `/think-brake` 通道（不是 `/api`），只接受 `peer.principal.kind === 'owner'`。在 DSH `0.3.0-rc.5` 中，`rpc.handle` 要求所属作用域的 `webServer` 已激活；因此注册会同时等待 `connection` 与 `webServer`，二者就绪后才挂载路由，避免先拿到 `connection` 就调用而让子作用域永久停在失败状态。停用再启用或重启会撤销并重新挂载这一条路由。
+宿主 RPC 注册在受保护的 `/think-brake` 通道（不是 `/api`），只接受 `peer.principal.kind === 'owner'`。在 DSH `0.3.0-rc.5` 中，`rpc.handle` 要求所属作用域的 `webServer` 已激活；因此注册会同时等待 `connection` 与 `webServer`，二者就绪后才挂载路由，避免先拿到 `connection` 就调用而让子作用域永久停在失败状态。停用再启用或重启会撤销子作用域并挂载新路由。若依赖就绪后挂载仍暂时抛错，会按 `100`、`500`、`2000` ms 的间隔重试（合计最多 4 次尝试），记录每次错误名/错误码；最终仍失败时写入 `settings/rpc-registration-exhausted`，此时路由在重载前仍不可用。作用域卸载会取消尚未触发的重试。
 
-诊断字段写入同一份 `events.jsonl`：`settings/rpc-waiting`（debug）、`settings/rpc-registered`（info，含通道与两个依赖）、`settings/rpc-registration-failed`（error，含错误名/错误码等安全字段）、`settings/rpc-unavailable`（warn）记录注册生命周期；`settings/rpc-completed`（info）记录 `status`、`save`、`reset` 的成功动作；`settings/rpc-failed` 记录 `auth`、`aborted`、`snapshot`、`validation`、`editor-unavailable`、`editor-edit` 或 `dispatch` 阶段及安全的错误名/错误码/HTTP 状态。日志不记录配置值、补丁、状态快照、原始错误消息或请求载荷。客户端遇到被拒绝的传输或无法解析的结果时会显示“设置服务暂时不可访问”，只把错误名、错误码、HTTP 状态和动作写入浏览器控制台，不记录响应正文。
+诊断字段写入同一份 `events.jsonl`：`settings/rpc-waiting`（debug）、`settings/rpc-registered`（info，含通道、两个依赖与成功时的 `attempt`）、`settings/rpc-registration-failed`（error，含 `attempt`、`retryScheduled` 与错误名/错误码等安全字段）、`settings/rpc-registration-exhausted`（error，重试耗尽）、`settings/rpc-unavailable`（warn）记录注册生命周期；`settings/rpc-completed`（info）记录 `status`、`save`、`reset` 的成功动作；`settings/rpc-failed` 记录 `auth`、`aborted`、`snapshot`、`validation`、`editor-unavailable`、`editor-edit` 或 `dispatch` 阶段及安全的错误名/错误码/HTTP 状态（仅当异常对象或消息中可识别时）。日志不记录配置值、补丁、状态快照、原始错误消息或请求载荷。客户端仅在 RPC 调用抛出传输/解析异常或本机连接对象不可用时显示独立的中性“设置服务暂时不可访问”提示（`error.transport`）；浏览器控制台只写动作和异常的错误名、错误码、HTTP 状态（若可识别），不写原始消息或响应正文。收到显式业务拒绝仍使用对应的拒绝/校验提示；成功信封内的畸形状态显示 `error.badResponse`；保存/复位的传输歧义则按下文进入有界确认，不一定立即显示传输错误。
 
 | endpoint | payload | 成功返回值 |
 | --- | --- | --- |
@@ -221,9 +221,9 @@ dsh plugin --profile desktop add link:<path-to-dsh-think-brake>
 npm test
 ```
 
-当前验证记录：`node --test` 共 **124 项全部通过**：既有 93 项检测器/引擎/日志/宿主回归，加上 18 项设置服务与 RPC 测试、13 项设置面板客户端测试。
+当前验证记录：`node --test` 共 **127 项全部通过**：既有 93 项检测器/引擎/日志/宿主回归，加上 21 项设置服务与 RPC 测试、13 项设置面板客户端测试。
 
-- `test/settings.test.mjs`（18 项）：默认值镜像、安全状态快照、受控字段校验、保留无关配置且不修改输入、UI 默认复位、拒绝未知/畸形/冲突/原型污染补丁；仅 `connection` 就绪时不注册、补上 `webServer` 后只注册一次、注册抛错被隔离并写安全日志、状态/保存/复位各结果与失败阶段记录不夹带载荷或原始异常、owner 拒绝、中止、显式缺失编辑器、经 `editor.edit` 保存/复位、失败归类不泄露内部信息。
+- `test/settings.test.mjs`（21 项）：默认值镜像、安全状态快照、受控字段校验、保留无关配置且不修改输入、UI 默认复位、拒绝未知/畸形/冲突/原型污染补丁；仅 `connection` 就绪时不注册、补上 `webServer` 后只注册一次、挂载临时失败时有界重试并成功、持续失败在次数上限后记录耗尽、作用域卸载取消待执行重试、错误日志不含原始异常或敏感载荷、状态/保存/复位各结果与失败阶段记录、owner 拒绝、中止、显式缺失编辑器、经 `editor.edit` 保存/复位、失败归类不泄露内部信息。
 - `test/client.test.mjs`（13 项）：包清单、双语词典完整性、仅 `tb-` 前缀样式与主题变量、工具坞独立/协作/预存在 hub 生命周期、快照与表单解析、被拒绝的传输与客户端断开使用独立提示且只保留安全的错误元数据、显式拒绝不重试、传输中断后有界轮询确认、旧值/异值/不可达/取消分类与英文中文提示、请求通道固定。
 - 既有 `test/index.test.mjs` 仅把日志中插件版本断言更新为当前 `0.5.1`，其余行为断言不变。
 

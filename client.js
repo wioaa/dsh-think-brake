@@ -616,7 +616,14 @@ window.__ModuleLoader__.load({
       const facts = {};
       if (error && typeof error.name === 'string' && error.name) facts.name = error.name.slice(0, 80);
       if (error && typeof error.code === 'string' && error.code) facts.code = error.code.slice(0, 80);
-      if (error && typeof error.status === 'number' && Number.isFinite(error.status)) facts.status = error.status;
+      if (error && typeof error.status === 'number' && Number.isFinite(error.status)) {
+        facts.status = error.status;
+      } else if (error && typeof error.message === 'string') {
+        // The rc.5 browser RPC client wraps HTTP failures in plain Error messages.
+        // Keep only a recognizable status code, never the message or response body.
+        const match = /\b(?:HTTP(?:\s+status)?|status(?:\s+code)?)\s*[:=]?\s*([1-5]\d{2})\b/i.exec(error.message);
+        if (match) facts.status = Number(match[1]);
+      }
       return facts;
     }
 

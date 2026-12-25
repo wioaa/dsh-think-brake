@@ -6,6 +6,7 @@ export const PLUGIN_VERSION = '0.5.1';
 export const RPC_CHANNEL = '/think-brake';
 export const SETTINGS_RPC_ACTIONS = Object.freeze(['status', 'save', 'reset']);
 export const SETTINGS_RPC_DEPENDENCIES = Object.freeze(['connection', 'webServer']);
+export const SETTINGS_RPC_RETRY_DELAYS = Object.freeze([100, 500, 2000]);
 
 export const DEFAULT_UI_CONFIG = Object.freeze({
   mode: DEFAULT_CONFIG.mode,
@@ -368,7 +369,7 @@ export function createSettingsRpcHandler({ ctx, engine, version = PLUGIN_VERSION
 }
 
 export function registerSettingsRpc(ctx, options = {}) {
-  const { onEvent } = options;
+  const { onEvent, retryDelays = SETTINGS_RPC_RETRY_DELAYS } = options;
   if (typeof ctx?.inject !== 'function') {
     reportSettings(onEvent, 'settings/rpc-unavailable', { reason: 'inject-missing' }, 'warn');
     return undefined;
@@ -382,14 +383,44 @@ export function registerSettingsRpc(ctx, options = {}) {
       reportSettings(onEvent, 'settings/rpc-unavailable', { reason: 'rpc-handle-missing', dependencies }, 'warn');
       return undefined;
     }
-    try {
-      // Host RPC routes belong to the webserver; waiting for both services avoids
-      // a cold-start registration failure that would otherwise stay latched.
-      rpc.handle(RPC_CHANNEL, handler);
-      reportSettings(onEvent, 'settings/rpc-registered', { channel: RPC_CHANNEL, dependencies }, 'info');
-    } catch (error) {
-      reportSettings(onEvent, 'settings/rpc-registration-failed', { channel: RPC_CHANNEL, dependencies, ...errorFacts(error) }, 'error');
-    }
-    return undefined;
+    const delays = Array.isArray(retryDelays) ? retryDelays : [];
+    let attempt = 0;
+    let retryTimer = null;
+    let disposed = false;
+    const dispose = () => {
+      disposed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = null;
+    };
+    const register = () => {
+      retryTimer = null;
+      if (disposed) return;
+      attempt += 1;
+      try {
+        // Host RPC routes belong to the webserver and to this child scope. Waiting
+        // for both services avoids a cold-start registration failure that would
+        // otherwise stay latched on a failed fiber.
+        rpc.handle(RPC_CHANNEL, handler);
+        reportSettings(onEvent, 'settings/rpc-registered', { channel: RPC_CHANNEL, dependencies, attempt }, 'info');
+      } catch (error) {
+        const delay = delays[attempt - 1];
+        const retryScheduled = Number.isFinite(delay) && delay >= 0 && !disposed;
+        reportSettings(onEvent, 'settings/rpc-registration-failed', {
+          channel: RPC_CHANNEL,
+          dependencies,
+          attempt,
+          retryScheduled,
+          ...errorFacts(error),
+        }, 'error');
+        if (retryScheduled) {
+          retryTimer = setTimeout(register, delay);
+          retryTimer.unref?.();
+        } else {
+          reportSettings(onEvent, 'settings/rpc-registration-exhausted', { channel: RPC_CHANNEL, dependencies, attempts: attempt }, 'error');
+        }
+      }
+    };
+    register();
+    return dispose;
   });
 }

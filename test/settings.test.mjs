@@ -312,6 +312,7 @@ test('registerSettingsRpc waits for both connection and an active webServer befo
   let callbacks = 0;
   let started = false;
   let registeredRpc = null;
+  let cleanup = null;
   const ctx = {
     inject(dependencies, callback) {
       injected.push([...dependencies]);
@@ -319,7 +320,7 @@ test('registerSettingsRpc waits for both connection and an active webServer befo
         if (started || !dependencies.every((name) => active.has(name))) return;
         started = true;
         callbacks += 1;
-        callback({
+        cleanup = callback({
           connection: {
             rpc: {
               handle(channel, handler) {
@@ -336,7 +337,7 @@ test('registerSettingsRpc waits for both connection and an active webServer befo
       run();
       return {
         activate(name) { active.add(name); run(); },
-        dispose() {},
+        dispose() { cleanup?.(); },
       };
     },
   };
@@ -364,11 +365,14 @@ test('registerSettingsRpc waits for both connection and an active webServer befo
   assert.equal(registeredRpc, handled[0].handler);
   assert.equal(events.filter((entry) => entry.event === 'settings/rpc-registered').length, 1);
   assert.equal(events.find((entry) => entry.event === 'settings/rpc-registered').fields.channel, '/think-brake');
+  assert.equal(events.find((entry) => entry.event === 'settings/rpc-registered').fields.attempt, 1);
+  assert.equal(typeof cleanup, 'function');
 
   fiber.activate('connection');
   fiber.activate('webServer');
   assert.equal(callbacks, 1);
   assert.equal(handled.length, 1);
+  fiber.dispose();
   assert.equal(registerSettingsRpc({}, { engine }), undefined);
 });
 
@@ -394,6 +398,7 @@ test('registerSettingsRpc contains and logs registration failures without record
   };
   assert.doesNotThrow(() => registerSettingsRpc(ctx, {
     engine: fakeEngine(),
+    retryDelays: [],
     onEvent(event, fields, level) { events.push({ event, fields, level }); },
   }));
   const failed = events.find((entry) => entry.event === 'settings/rpc-registration-failed');
@@ -402,6 +407,9 @@ test('registerSettingsRpc contains and logs registration failures without record
   assert.equal(failed.fields.channel, '/think-brake');
   assert.equal(failed.fields.errorName, 'RegistrationError');
   assert.equal(failed.fields.errorCode, 'E_ROUTE');
+  assert.equal(failed.fields.attempt, 1);
+  assert.equal(failed.fields.retryScheduled, false);
+  assert.equal(events.filter((entry) => entry.event === 'settings/rpc-registration-exhausted').length, 1);
   assert.equal(JSON.stringify(events).includes('SENSITIVE_REGISTRATION_DETAIL'), false);
 
   const missing = [];
@@ -412,6 +420,107 @@ test('registerSettingsRpc contains and logs registration failures without record
     },
   }, { engine: fakeEngine(), onEvent(event, fields) { missing.push({ event, fields }); } });
   assert.ok(missing.some((entry) => entry.event === 'settings/rpc-unavailable' && entry.fields.reason === 'rpc-handle-missing'));
+});
+
+test('registerSettingsRpc retries a transient registration failure within its bound', async () => {
+  let calls = 0;
+  const events = [];
+  let cleanup;
+  const ctx = {
+    inject(dependencies, callback) {
+      cleanup = callback({
+        connection: {
+          rpc: {
+            handle() {
+              calls += 1;
+              if (calls < 3) {
+                const error = new Error('TRANSIENT_RAW_SECRET');
+                error.code = 'E_TEMPORARY';
+                throw error;
+              }
+            },
+          },
+        },
+        webServer: {},
+      });
+      return { dispose() { cleanup?.(); } };
+    },
+  };
+  registerSettingsRpc(ctx, {
+    engine: fakeEngine(),
+    retryDelays: [5, 10],
+    onEvent(event, fields, level) { events.push({ event, fields, level }); },
+  });
+  assert.equal(calls, 1);
+  assert.equal(events.filter((entry) => entry.event === 'settings/rpc-registration-failed').length, 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(calls, 3);
+  const failures = events.filter((entry) => entry.event === 'settings/rpc-registration-failed');
+  assert.deepEqual(failures.map((entry) => [entry.fields.attempt, entry.fields.retryScheduled]), [[1, true], [2, true]]);
+  const registered = events.filter((entry) => entry.event === 'settings/rpc-registered');
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0].fields.attempt, 3);
+  assert.equal(events.some((entry) => entry.event === 'settings/rpc-registration-exhausted'), false);
+  assert.equal(JSON.stringify(events).includes('TRANSIENT_RAW_SECRET'), false);
+  cleanup();
+});
+
+test('registerSettingsRpc stops after bounded retries and logs exhaustion without raw errors', async () => {
+  let calls = 0;
+  const events = [];
+  const ctx = {
+    inject(dependencies, callback) {
+      callback({
+        connection: { rpc: { handle() { calls += 1; throw new Error('PERSISTENT_RAW_SECRET'); } } },
+        webServer: {},
+      });
+      return { dispose() {} };
+    },
+  };
+  registerSettingsRpc(ctx, {
+    engine: fakeEngine(),
+    retryDelays: [1, 2],
+    onEvent(event, fields, level) { events.push({ event, fields, level }); },
+  });
+  assert.equal(calls, 1);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(calls, 3);
+  const failures = events.filter((entry) => entry.event === 'settings/rpc-registration-failed');
+  assert.deepEqual(failures.map((entry) => [entry.fields.attempt, entry.fields.retryScheduled]), [[1, true], [2, true], [3, false]]);
+  const exhausted = events.filter((entry) => entry.event === 'settings/rpc-registration-exhausted');
+  assert.equal(exhausted.length, 1);
+  assert.equal(exhausted[0].fields.attempts, 3);
+  assert.equal(events.some((entry) => entry.event === 'settings/rpc-registered'), false);
+  assert.equal(JSON.stringify(events).includes('PERSISTENT_RAW_SECRET'), false);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(calls, 3);
+});
+
+test('disposing the injected scope cancels a pending registration retry', async () => {
+  let calls = 0;
+  const events = [];
+  let cleanup;
+  const ctx = {
+    inject(dependencies, callback) {
+      cleanup = callback({
+        connection: { rpc: { handle() { calls += 1; throw new Error('retry later'); } } },
+        webServer: {},
+      });
+      return { dispose() { cleanup?.(); } };
+    },
+  };
+  registerSettingsRpc(ctx, {
+    engine: fakeEngine(),
+    retryDelays: [25],
+    onEvent(event, fields) { events.push({ event, fields }); },
+  });
+  assert.equal(calls, 1);
+  assert.equal(typeof cleanup, 'function');
+  cleanup();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(calls, 1);
+  assert.equal(events.filter((entry) => entry.event === 'settings/rpc-registration-failed').length, 1);
+  assert.equal(events.some((entry) => entry.event === 'settings/rpc-registration-exhausted' || entry.event === 'settings/rpc-registered'), false);
 });
 
 test('settings RPC logs outcomes and failure stages without recording payloads, config values, or raw errors', async () => {

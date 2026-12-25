@@ -474,6 +474,10 @@ test('formatCount, RPC failure mapping, and commit notices use honest localized 
   const networkError = Object.assign(new Error('PRIVATE_RESPONSE_BODY'), { name: 'HostRpcError', code: 'HTTP_404', status: 404, body: 'PRIVATE_BODY' });
   assert.deepEqual(plain(api.transportErrorFacts(networkError)), { name: 'HostRpcError', code: 'HTTP_404', status: 404 });
   assert.equal(JSON.stringify(api.transportErrorFacts(networkError)).includes('PRIVATE'), false);
+  const plainRc5Error = new Error('RPC call failed with HTTP 404: PRIVATE_RESPONSE_BODY');
+  assert.deepEqual(plain(api.transportErrorFacts(plainRc5Error)), { name: 'Error', status: 404 });
+  assert.equal(JSON.stringify(api.transportErrorFacts(plainRc5Error)).includes('PRIVATE'), false);
+  assert.deepEqual(plain(api.transportErrorFacts(new Error('PRIVATE_MESSAGE_WITHOUT_STATUS 12345'))), { name: 'Error' });
   assert.deepEqual(plain(api.transportErrorFacts(null)), {});
 
   assert.deepEqual(plain(api.noticeForCommit({ outcome: 'rejected', error: { code: 'think-brake/invalid' } }, 'save')), { kind: 'error', key: 'error.invalid' });
