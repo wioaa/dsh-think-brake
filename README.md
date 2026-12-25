@@ -2,7 +2,7 @@
 
 给 DeepSeek Harness（DSH）加一个**生成退化刹车**：持续接收模型流，识别“已经失控却还在继续”的输出；命中后中断当前生成、从恢复回合的模型请求里撤掉工具，并要求模型用已有信息重新给出简短回答。
 
-> 独立实现，受公开的 DSH 防过想/防循环插件思路启发，不是任何上游项目的下载包或复制件。当前版本 `0.4.0`。
+> 独立实现，受公开的 DSH 防过想/防循环插件思路启发，不是任何上游项目的下载包或复制件。当前版本 `0.5.1`。
 
 ## 它截断什么
 
@@ -67,7 +67,7 @@
 
 ## 安装
 
-需要支持插件与 bundle 的 DSH（本仓库开发与验证环境为本机 `0.3.0-rc.4`）。
+需要支持插件、bundle 与客户端设置槽的 DSH；`engines.dsh` 声明 `^0.3.0-rc.4`，本机当前运行 `0.3.0-rc.5`。主机侧历史验证见「验证」。
 
 ```powershell
 git clone https://github.com/wioaa/dsh-think-brake.git
@@ -76,9 +76,36 @@ dsh plugin --profile desktop add link:<path-to-dsh-think-brake>
 
 也可在 DSH 插件管理界面选择本地目录。升级源码后，在插件管理里停用再启用，或重新加载插件。插件只处理新到达的流，不追溯已生成的内容。
 
+## 原生设置面板与 RPC
+
+`0.5.0` 增加中英双语的原生「设置 → 思考刹车」面板；`0.5.1` 修复 DSH `0.3.0-rc.5` 冷启动后面板无法读取状态的问题并加入设置 RPC 诊断日志。独立使用时它注册为 `settings.section`；检测到同页聚合工具坞（Wioaa Toolbox 的 `__dshWioaaToolboxV1` 协议，顺序 `61`，位于聚合入口 `60` 与 standing relay `62` 之间）时改为在工具坞内协作显示，不再保留独立的设置导航行。卸载插件会同时收回条目与样式。
+
+面板只展示并编辑白名单标量，运行时字段均取自当前生效配置：
+
+- **防护模式**：`mode`（`auto` 自动拦截 / `remind` 只提醒 / `off` 关闭）；`budgetEnabled` 是默认关闭的旧步数、工具调用、字符数与超时预算，纯退化刹车不需要。
+- **退化检测**：`detector.enabled`。
+- **Token N-gram 校准（可选）**：`tokenNgram.enabled`、`tokenNgram.mode`（`shadow` 影子校准 / `enforce` 强制刹车）。默认关闭，且它是近似词法估算，不是模型真实 token 概率或语义判断；启用后建议先用影子模式校准。
+- **恢复回合**：`detector.maxRecoveryAttempts`（非负整数，`0` 只取消不恢复）、`finalMaxTokens`（正整数）、`finalTimeoutMs`（正数毫秒）。
+
+「保存更改」只提交改动字段；「恢复默认」只重置上述 UI 可编辑字段。两者都会从最新配置合并，保留未展示的原始字段及嵌套配置（如停止词、阈值、工具分类、日志目录），先经 `normalizeConfig` 校验，再通过宿主官方 `configEditor.edit(ctx.fiber.entry, updater)` 持久化，不直接重写 `cordis.patch.yml`。其他参数仍在配置文件里调整。面板显示的是**配置的模式**；会话内 `/think ...` 临时切换不会写回配置，也不代表当前生效的临时覆盖。已流出的文本不会回滚。
+
+运行时卡片通过宿主 RPC 读取只读快照：已配置模式、累计回合 `turns`、退化命中 `degenerationHits`、强制终止 `forcedFinals`、最终回答完成 `finalAnswers`、拦截 `blocks`；若显示 `estimatedSavedSteps`，它只是按旧预算步数差得到的粗略估算，不代表真实节省的调用、费用或模型 token。快照不返回工具名单、日志/指标目录、原始配置对象或历史正文。
+
+宿主 RPC 注册在受保护的 `/think-brake` 通道（不是 `/api`），只接受 `peer.principal.kind === 'owner'`。在 DSH `0.3.0-rc.5` 中，`rpc.handle` 要求所属作用域的 `webServer` 已激活；因此注册会同时等待 `connection` 与 `webServer`，二者就绪后才挂载路由，避免先拿到 `connection` 就调用而让子作用域永久停在失败状态。停用再启用或重启会撤销并重新挂载这一条路由。
+
+诊断字段写入同一份 `events.jsonl`：`settings/rpc-waiting`（debug）、`settings/rpc-registered`（info，含通道与两个依赖）、`settings/rpc-registration-failed`（error，含错误名/错误码等安全字段）、`settings/rpc-unavailable`（warn）记录注册生命周期；`settings/rpc-completed`（info）记录 `status`、`save`、`reset` 的成功动作；`settings/rpc-failed` 记录 `auth`、`aborted`、`snapshot`、`validation`、`editor-unavailable`、`editor-edit` 或 `dispatch` 阶段及安全的错误名/错误码/HTTP 状态。日志不记录配置值、补丁、状态快照、原始错误消息或请求载荷。客户端遇到被拒绝的传输或无法解析的结果时会显示“设置服务暂时不可访问”，只把错误名、错误码、HTTP 状态和动作写入浏览器控制台，不记录响应正文。
+
+| endpoint | payload | 成功返回值 |
+| --- | --- | --- |
+| `status` | `{}` | `{ version, config, defaults, runtime }`，仅含上述 UI 字段与汇总计数 |
+| `save` | `{ patch }`，只允许 UI 字段的子集 | `{ saved: true }`；之后由面板重新读取 `status` 确认 |
+| `reset` | `{}` | `{ saved: true, reset: true }`；仅重置 UI 字段 |
+
+返回形状为 `{ ok: true, value }`，或 `{ ok: false, error: { code, message, details } }`。非法补丁、原型污染形状与未知字段在访问配置写入前拒绝；非 owner 返回 `think-brake/forbidden`；缺少 `configEditor` 或 `fiber.entry` 返回 `think-brake/unavailable`。写入会触发插件重启，RPC 可能短暂断开：面板不把传输中断当成最终失败，而是在有界次数内轮询 `status`，只有读回目标值才提示已保存生效；读回旧值提示未保存，读回别的值提示另有变更，始终连不上则保留草稿并提示可能已保存、稍后刷新核对。显式 `{ ok: false }` 不重试。切换或卸载面板会中止请求与等待。
+
 ## 配置
 
-编辑 profile 的 `cordis.patch.yml` 或通过插件配置注入；未写的字段用默认值。核心默认值：
+常用项可在「设置 → 思考刹车」修改；其余字段可编辑 profile 的 `cordis.patch.yml` 或通过插件配置注入；未写的字段用默认值。核心默认值：
 
 ```yaml
 - id: think-brake
@@ -180,11 +207,13 @@ dsh plugin --profile desktop add link:<path-to-dsh-think-brake>
 - `detector.js`：纯流式字符级硬规则。短窗重复保留流式增量索引；带间隔的大段重复在尾窗做覆盖统计；终止词使用独立可见尾窗，隐藏推理绕过终止词语义检测。
 - `token-ngram.js`：默认关闭的可选近似词法 tokenizer、按通道有界滑窗的 N-Gram 特征和影子/强制阈值。
 - `config.js`：默认配置、校验、混合工具分类。
+- `settings.js`：面板共享的默认值/安全快照、补丁校验与无原型污染合并、UI 默认复位、等待 `connection` 与 `webServer` 的 owner-only RPC 注册与脱敏诊断、官方 `configEditor` 持久化。
+- `client.js`：原生设置面板（中英双语、宿主主题变量、工具坞协作/独立回退）、有界状态确认与错误提示。
 - `engine.js`：每 Agent/回合状态机、退化归因、恢复队列、工具 guard、统计；可选旧预算模式。
-- `index.js`：Cordis/DSH 接线、取消请求、恢复排队、工具撤除、定时器与权限、日志落点。
+- `index.js`：Cordis/DSH 接线、取消请求、恢复排队、工具撤除、定时器与权限、日志落点与设置 RPC 注册。
 - `logger.js`：有界轮转、脱敏、失败降级的 JSONL 事件日志。
 - `metrics.js`：原子写入统计。
-- `test/*.test.mjs`：检测器、近似 token N-Gram、引擎、宿主接线、日志和配置回归。
+- `test/*.test.mjs`：检测器、近似 token N-Gram、引擎、宿主接线、日志、配置与 RPC、面板客户端行为的回归。
 
 ## 验证
 
@@ -192,9 +221,15 @@ dsh plugin --profile desktop add link:<path-to-dsh-think-brake>
 npm test
 ```
 
-当前验证记录：`node --test` 共 **93 项全部通过**，覆盖字符检测器边界与误报、通道隔离、可选 token N-Gram 配置/词法切分/正常代码与变体标点循环/影子与强制模式、自然语言恢复入口、`off` 后不分析尾词、恢复/超时/延迟提示竞争、工具分类优先级、PTC 风格未知工具、JSONL 变体脱敏与轮转、写失败降级，以及真实插件入口的日志与故障注入。
+当前验证记录：`node --test` 共 **124 项全部通过**：既有 93 项检测器/引擎/日志/宿主回归，加上 18 项设置服务与 RPC 测试、13 项设置面板客户端测试。
 
-同时在真实 DSH `0.3.0-rc.4` 无头运行时上用确定性本地 mock 模型验证了 `0.4.0`：
+- `test/settings.test.mjs`（18 项）：默认值镜像、安全状态快照、受控字段校验、保留无关配置且不修改输入、UI 默认复位、拒绝未知/畸形/冲突/原型污染补丁；仅 `connection` 就绪时不注册、补上 `webServer` 后只注册一次、注册抛错被隔离并写安全日志、状态/保存/复位各结果与失败阶段记录不夹带载荷或原始异常、owner 拒绝、中止、显式缺失编辑器、经 `editor.edit` 保存/复位、失败归类不泄露内部信息。
+- `test/client.test.mjs`（13 项）：包清单、双语词典完整性、仅 `tb-` 前缀样式与主题变量、工具坞独立/协作/预存在 hub 生命周期、快照与表单解析、被拒绝的传输与客户端断开使用独立提示且只保留安全的错误元数据、显式拒绝不重试、传输中断后有界轮询确认、旧值/异值/不可达/取消分类与英文中文提示、请求通道固定。
+- 既有 `test/index.test.mjs` 仅把日志中插件版本断言更新为当前 `0.5.1`，其余行为断言不变。
+
+设置面板已在 DSH `0.3.0-rc.5` 的原生设置页实际加载：工具箱停用时为独立入口，启用时嵌入「插件工具栏」。`0.5.0` 的写入流程曾在本机实际 profile 中通过界面点击保存并生效，但主机重启后的首次读取失败；`0.5.1` 重载真实主机后，JSONL 已记录 `settings/rpc-registered`、`channel: "/think-brake"`、`dependencies: ["connection", "webServer"]`。自动化桌面访问当时未获批准，因此本次修复后的实机面板点击读取/保存与再次重启确认仍应由界面端复核；客户端单测使用隔离 VM、React/槽位/连接桩，不等同于浏览器端到端测试。
+
+此前在 DSH `0.3.0-rc.4` 无头运行时上用确定性本地 mock 模型验证了 `0.4.0`（核心引擎行为延续到 `0.5.1`，由既有回归覆盖）：
 
 - `tokenNgram.enabled: true` + 默认 `mode: shadow`：重复词法循环在字符硬规则未命中的样本上产生 4 次特征检查、1 次 `would-trigger`（`enforced: false`），回合正常 `completed`，可见回答完整；零退化命中、零取消、零强制收尾，metrics 记录真实 token/特征计数，日志不含原始词句。
 - 同一负载显式切到 `mode: enforce`：字符硬规则仍未命中，而 `token-ngram` 以 `enforced: true` 触发 `degeneration-token-ngram`；原请求被 `think-brake: degeneration-token-ngram` hook 取消，恢复请求实际 `tools=0`、`maxTokens=256`（测试配置），最终回答完成；软/硬预算命中与估算节省步数保持 0。
