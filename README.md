@@ -67,7 +67,7 @@
 
 ## 安装
 
-需要支持插件、bundle 与客户端设置槽的 DSH；`engines.dsh` 声明 `^0.3.0-rc.4`，本机当前运行 `0.3.0-rc.5`。主机侧历史验证见「验证」。
+需要支持插件、bundle 与客户端设置槽的 DSH；`engines.dsh` 声明 `>=0.3.0-rc.4 <0.5.0-0`（覆盖 `0.3.x` 与 `0.4.x`），已在 `0.3.0-rc.5` 与 `0.4.0-rc.1` 验证。主机侧验证见「验证」。
 
 ```powershell
 git clone https://github.com/wioaa/dsh-think-brake.git
@@ -228,6 +228,8 @@ npm test
 - 既有 `test/index.test.mjs` 仅把日志中插件版本断言更新为当前 `0.5.1`，其余行为断言不变。
 
 设置面板已在 DSH `0.3.0-rc.5` 的原生设置页实际加载：工具箱停用时为独立入口，启用时嵌入「插件工具栏」。`0.5.0` 的写入流程曾在本机实际 profile 中通过界面点击保存并生效，但主机重启后的首次读取失败；`0.5.1` 重载真实主机后，JSONL 已记录 `settings/rpc-registered`、`channel: "/think-brake"`、`dependencies: ["connection", "webServer"]`。自动化桌面访问当时未获批准，因此本次修复后的实机面板点击读取/保存与再次重启确认仍应由界面端复核；客户端单测使用隔离 VM、React/槽位/连接桩，不等同于浏览器端到端测试。
+
+DSH `0.4.0-rc.1` 实机复核：放宽 `engines.dsh` 并停用再启用后，宿主以 `0.5.1` 加载插件，`events.jsonl` 记录 `plugin/loaded`、`settings/rpc-registered`（`attempt: 1`）与 `turn/started`；设置页的「插件工具栏 → 思考刹车」页签与停用工具箱后的独立「思考刹车」入口都能读取已保存配置与运行统计。未改动任何宿主 API 调用。
 
 此前在 DSH `0.3.0-rc.4` 无头运行时上用确定性本地 mock 模型验证了 `0.4.0`（核心引擎行为延续到 `0.5.1`，由既有回归覆盖）：
 
