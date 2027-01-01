@@ -178,7 +178,7 @@ test('package and client manifest expose the web client while preserving the exi
       '@deepseek-ai/dsh-client-connection',
     ],
   });
-  assert.equal(packageJson.engines.dsh, '^0.3.0-rc.4');
+  assert.equal(packageJson.engines.dsh, '>=0.3.0-rc.4 <0.5.0-0');
   for (const relative of ['index.js', 'client.js', 'settings.js', 'engine.js', 'detector.js', 'token-ngram.js', 'config.js', 'metrics.js', 'logger.js', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'README.md', 'LICENSE']) {
     assert.ok(packageJson.files.includes(relative), `package files: ${relative}`);
   }
