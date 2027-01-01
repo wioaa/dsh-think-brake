@@ -4,6 +4,8 @@ export const DEFAULT_READ_ONLY_TOOLS = Object.freeze([
   'read',
   'read_file',
   'read_many_files',
+  'read_image',
+  'read_video',
   'read_page',
   'read_url',
   'view',
@@ -29,11 +31,24 @@ export const DEFAULT_READ_ONLY_TOOLS = Object.freeze([
   'fetch',
   'fetch_url',
   'fetch_page',
-  'read_page',
   'x_search',
-  'mcp_resources',
-  'list_mcp_resources',
   'read_mcp_resource',
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'mcp_resources',
+  'session_search',
+  'session_event_search',
+  'session_trace',
+  'session_event_trace',
+  'session_event_read',
+  'job_list',
+  'job_output',
+  'terminal_read',
+  'terminal_list',
+  'get_goal',
+  'skill',
+  'team_task_get',
+  'team_task_list',
 ]);
 
 export const DEFAULT_WRITE_TOOLS = Object.freeze([
@@ -52,6 +67,16 @@ export const DEFAULT_WRITE_TOOLS = Object.freeze([
   'mkdir',
   'str_replace',
   'insert',
+  'str_replace_editor',
+  'terminal_open',
+  'terminal_send',
+  'terminal_close',
+  'terminal_signal',
+  'job_kill',
+  'create_goal',
+  'update_goal',
+  'team_task_create',
+  'team_task_update',
 ]);
 
 export const DEFAULT_SHELL_TOOLS = Object.freeze([
@@ -64,7 +89,13 @@ export const DEFAULT_SHELL_TOOLS = Object.freeze([
   'exec',
   'run_command',
   'execute_command',
+  'terminal_open',
+  'terminal_send',
+  'terminal_signal',
 ]);
+
+export const WRITE_LIKE_TOOL_NAME = /(?:^|[_-])(?:apply|close|create|delete|edit|install|insert|kill|mkdir|move|open|patch|remove|rename|replace|save|send|set|signal|toggle|uninstall|update|write)(?:[_-]|$)/iu;
+export const LOG_LEVEL_NAMES = Object.freeze(['debug', 'info', 'warn', 'error']);
 
 const COMPLEX_TRAIT_PATTERN = /(?:修复|调试|重构|实现|报错|错误|异常|堆栈|测试|补丁|代码|函数|编译|构建|迁移|排查|诊断|分析|调查|优化|设计|开发|编写|配置|部署|安装|插件|脚本|项目|文件|fix|debug|bug|refactor|implement|error|stack\s*trace|test|patch|code|function|compile|build|migrate|troubleshoot|analy[sz]e|investigate|optimi[sz]e|design|develop|configure|deploy|install|plugin|script|project|file)/iu;
 
@@ -105,6 +136,11 @@ export const DEFAULT_CONFIG = Object.freeze({
   finalFollowupWaitMs: 15000,
   maxHistory: 200,
   metricsDir: '',
+  loggingEnabled: true,
+  logLevel: 'info',
+  logDir: '',
+  logMaxBytes: 2 * 1024 * 1024,
+  logMaxFiles: 5,
   readOnlyTools: DEFAULT_READ_ONLY_TOOLS,
   writeTools: DEFAULT_WRITE_TOOLS,
   shellTools: DEFAULT_SHELL_TOOLS,
@@ -147,6 +183,11 @@ export function normalizeConfig(raw) {
     finalFollowupWaitMs: positiveNumber(raw, 'finalFollowupWaitMs', 15000, false),
     maxHistory: positiveNumber(raw, 'maxHistory', 200, true),
     metricsDir: stringValue(raw, 'metricsDir', ''),
+    loggingEnabled: booleanValue(raw, 'loggingEnabled', true),
+    logLevel: logLevelValue(raw, 'logLevel', 'info'),
+    logDir: stringValue(raw, 'logDir', ''),
+    logMaxBytes: positiveNumber(raw, 'logMaxBytes', 2 * 1024 * 1024, true),
+    logMaxFiles: positiveNumber(raw, 'logMaxFiles', 5, true),
     readOnlyTools: new Set(stringList(raw, 'readOnlyTools', DEFAULT_READ_ONLY_TOOLS, true)),
     writeTools: new Set(stringList(raw, 'writeTools', DEFAULT_WRITE_TOOLS, false)),
     shellTools: new Set(stringList(raw, 'shellTools', DEFAULT_SHELL_TOOLS, false)),
@@ -205,6 +246,14 @@ function booleanValue(raw, key, fallback) {
 function stringValue(raw, key, fallback) {
   const value = raw[key] ?? fallback;
   if (typeof value !== 'string') throw new TypeError(`think-brake: config.${key} must be a string`);
+  return value;
+}
+
+function logLevelValue(raw, key, fallback) {
+  const value = raw[key] ?? fallback;
+  if (!LOG_LEVEL_NAMES.includes(value)) {
+    throw new TypeError(`think-brake: config.${key} must be one of ${LOG_LEVEL_NAMES.join(', ')}`);
+  }
   return value;
 }
 

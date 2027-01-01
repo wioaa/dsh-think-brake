@@ -1,6 +1,6 @@
 {
   "name": "dsh-think-brake",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Think Brake for DeepSeek Harness: detect repetitive, whitespace-flooded, or unstopped marker output in the stream, cancel the degenerate run, withdraw tools, and retry with a bounded recovery answer.",
   "license": "MIT",
   "type": "module",
@@ -17,6 +17,7 @@
     "detector.js",
     "config.js",
     "metrics.js",
+    "logger.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

@@ -28,6 +28,11 @@ export const DEFAULT_DETECTOR_CONFIG = Object.freeze({
   repeatNGramChars: 24,
   repeatMaxUniqueRatio: 0.38,
   repeatMinOccurrences: 4,
+  repeatCoverageWindowChars: 16384,
+  repeatCoverageCheckEveryChars: 256,
+  repeatCoverageMinChars: 480,
+  repeatCoverageMinRepeatedRatio: 0.65,
+  repeatCoverageMinOccurrences: 3,
   longRepeatWindowChars: 32768,
   longRepeatMinMatchChars: 160,
   whitespaceWindowChars: 320,
@@ -54,6 +59,11 @@ export function normalizeDetectorConfig(raw) {
     repeatNGramChars: positiveInt(raw, 'repeatNGramChars', 24),
     repeatMaxUniqueRatio: positiveRatio(raw, 'repeatMaxUniqueRatio', 0.38),
     repeatMinOccurrences: positiveInt(raw, 'repeatMinOccurrences', 4),
+    repeatCoverageWindowChars: positiveInt(raw, 'repeatCoverageWindowChars', 16384),
+    repeatCoverageCheckEveryChars: positiveInt(raw, 'repeatCoverageCheckEveryChars', 256),
+    repeatCoverageMinChars: positiveInt(raw, 'repeatCoverageMinChars', 480),
+    repeatCoverageMinRepeatedRatio: positiveRatio(raw, 'repeatCoverageMinRepeatedRatio', 0.65),
+    repeatCoverageMinOccurrences: atLeastTwo(raw, 'repeatCoverageMinOccurrences', 3),
     longRepeatWindowChars: positiveInt(raw, 'longRepeatWindowChars', 32768),
     longRepeatMinMatchChars: positiveInt(raw, 'longRepeatMinMatchChars', 160),
     whitespaceWindowChars: positiveInt(raw, 'whitespaceWindowChars', 320),
@@ -68,6 +78,7 @@ export function normalizeDetectorConfig(raw) {
     maxRecoveryAttempts: nonNegativeInt(raw, 'maxRecoveryAttempts', 2),
   };
   if (cfg.repeatMinChars < cfg.repeatNGramChars + 20) throw new TypeError('think-brake: detector.repeatMinChars must exceed repeatNGramChars by at least 20');
+  if (cfg.repeatCoverageMinChars > cfg.repeatCoverageWindowChars) throw new TypeError('think-brake: detector.repeatCoverageMinChars must not exceed repeatCoverageWindowChars');
   if (cfg.longRepeatMinMatchChars > cfg.longRepeatWindowChars) throw new TypeError('think-brake: detector.longRepeatMinMatchChars must not exceed longRepeatWindowChars');
   if (cfg.whitespaceMinBlankChars > cfg.whitespaceWindowChars) throw new TypeError('think-brake: detector.whitespaceMinBlankChars must not exceed whitespaceWindowChars');
   return cfg;
@@ -80,6 +91,7 @@ export class DegenerationDetector {
       : normalizeDetectorConfig(config);
     this.windowChars = Math.max(
       this.config.repeatWindowChars,
+      this.config.repeatCoverageWindowChars,
       this.config.longRepeatWindowChars,
       this.config.whitespaceWindowChars,
       this.config.stopMarkerWindowChars,
@@ -122,28 +134,40 @@ export class DegenerationDetector {
   reset() {
     this.totalChars = 0;
     this.tail = '';
+    this.visibleTail = '';
     this.lastHeavyCheck = 0;
+    this.lastCoverageCheck = 0;
     this.longHash = 0;
     this.longIndex.clear();
     this.longRing?.fill(0);
     this.hit = null;
   }
 
-  push(text) {
+  push(text, options = {}) {
     if (!this.config.enabled || this.hit || typeof text !== 'string' || text.length === 0) return this.hit;
+    const channel = options?.channel === 'reasoning' ? 'reasoning' : 'visible';
     const history = this.tail + text;
     this.totalChars += text.length;
     this.tail = history.slice(-this.windowChars);
-    this.hit = this.evaluate();
+    if (channel !== 'reasoning') this.visibleTail = (this.visibleTail + text).slice(-this.windowChars);
+    this.hit = this.evaluate(channel);
     if (!this.hit) this.hit = this.scanLongPeriodicRepetition(history, history.length - text.length);
+    if (!this.hit && this.totalChars - this.lastCoverageCheck >= this.config.repeatCoverageCheckEveryChars) {
+      this.lastCoverageCheck = this.totalChars;
+      this.hit = this.checkRepeatedCoverage();
+    }
     return this.hit;
   }
 
-  evaluate() {
+  evaluate(channel = 'visible') {
     const whitespaceHit = this.checkWhitespace();
     if (whitespaceHit) return whitespaceHit;
-    const markerHit = this.checkStopMarkers();
-    if (markerHit) return markerHit;
+    // Reasoning routinely quotes stop words while planning code changes; marker
+    // rules only apply to the user-visible answer stream.
+    if (channel !== 'reasoning') {
+      const markerHit = this.checkStopMarkers();
+      if (markerHit) return markerHit;
+    }
     if (this.totalChars - this.lastHeavyCheck >= this.config.checkEveryChars || this.tail.length >= this.config.repeatMinChars && this.lastHeavyCheck === 0) {
       this.lastHeavyCheck = this.totalChars;
       const repeatHit = this.checkRepetition();
@@ -179,7 +203,8 @@ export class DegenerationDetector {
 
   checkStopMarkers() {
     const cfg = this.config;
-    const window = this.tail.slice(-cfg.stopMarkerWindowChars);
+    const window = this.visibleTail.slice(-cfg.stopMarkerWindowChars);
+    if (!window) return null;
     if (this.sentinelPattern) {
       this.sentinelPattern.lastIndex = 0;
       for (const match of window.matchAll(this.sentinelPattern)) {
@@ -252,6 +277,55 @@ export class DegenerationDetector {
     return null;
   }
 
+  checkRepeatedCoverage() {
+    const cfg = this.config;
+    const normalized = this.tail.slice(-cfg.repeatCoverageWindowChars).toLowerCase().replace(/\s+/gu, ' ').trim();
+    if (normalized.length < cfg.repeatCoverageMinChars) return null;
+    if (isPeriodicPrefix(normalized)) return null;
+    const n = cfg.repeatNGramChars;
+    const total = normalized.length - n + 1;
+    if (total <= 0) return null;
+    const counts = new Map();
+    for (let i = 0; i < total; i += 1) {
+      const gram = normalized.slice(i, i + n);
+      counts.set(gram, (counts.get(gram) ?? 0) + 1);
+    }
+    let repeatedPositions = 0;
+    let maxOccurrences = 0;
+    let currentRun = 0;
+    let maxRun = 0;
+    for (let i = 0; i < total; i += 1) {
+      const count = counts.get(normalized.slice(i, i + n)) ?? 1;
+      if (count > maxOccurrences) maxOccurrences = count;
+      if (count >= cfg.repeatCoverageMinOccurrences) {
+        repeatedPositions += 1;
+        currentRun += 1;
+        if (currentRun > maxRun) maxRun = currentRun;
+      } else {
+        currentRun = 0;
+      }
+    }
+    if (maxOccurrences < cfg.repeatCoverageMinOccurrences) return null;
+    const longestRepeatedChars = maxRun > 0 ? maxRun + n - 1 : 0;
+    if (longestRepeatedChars < cfg.repeatCoverageMinChars) return null;
+    const repeatedRatio = repeatedPositions / total;
+    if (repeatedRatio < cfg.repeatCoverageMinRepeatedRatio) return null;
+    return {
+      reason: 'degeneration-repetition',
+      detail: `输出大段内容反复出现：最近 ${normalized.length} 字符中 ${(repeatedRatio * 100).toFixed(1)}% 的 ${n} 字片段至少出现 ${cfg.repeatCoverageMinOccurrences} 次，最长重复段 ${longestRepeatedChars} 字符`,
+      metrics: {
+        windowChars: normalized.length,
+        uniqueRatio: counts.size / total,
+        maxOccurrences,
+        repeatedRatio,
+        longestRepeatedChars,
+        minOccurrences: cfg.repeatCoverageMinOccurrences,
+        n,
+        kind: 'gap-tolerant-coverage',
+      },
+    };
+  }
+
   scanLongPeriodicRepetition(history, oldTailLength) {
     if (!this.longRing) return null;
     const cfg = this.config;
@@ -313,6 +387,18 @@ export class DegenerationDetector {
   }
 }
 
+function isPeriodicPrefix(text) {
+  const prefix = new Int32Array(text.length);
+  for (let i = 1; i < text.length; i += 1) {
+    let length = prefix[i - 1];
+    while (length > 0 && text.charCodeAt(i) !== text.charCodeAt(length)) length = prefix[length - 1];
+    if (text.charCodeAt(i) === text.charCodeAt(length)) length += 1;
+    prefix[i] = length;
+  }
+  const period = text.length - prefix[text.length - 1];
+  return period > 0 && period * 2 <= text.length;
+}
+
 function bool(raw, key, fallback) {
   const value = raw[key] ?? fallback;
   if (typeof value !== 'boolean') throw new TypeError(`think-brake: detector.${key} must be a boolean`);
@@ -328,6 +414,12 @@ function positiveInt(raw, key, fallback) {
 function nonNegativeInt(raw, key, fallback) {
   const value = raw[key] ?? fallback;
   if (!Number.isSafeInteger(value) || value < 0) throw new TypeError(`think-brake: detector.${key} must be a non-negative integer`);
+  return value;
+}
+
+function atLeastTwo(raw, key, fallback) {
+  const value = raw[key] ?? fallback;
+  if (!Number.isSafeInteger(value) || value < 2) throw new TypeError(`think-brake: detector.${key} must be an integer of at least 2`);
   return value;
 }
 

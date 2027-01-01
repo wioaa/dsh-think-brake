@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a false brake, missed brake, recovery/guard bug, logging failure or crash.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Remove secrets, prompts, proprietary output and personal data before submitting. Never paste API keys or tokens.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Failure kind
+      options:
+        - False positive: normal output interrupted
+        - False negative: degenerate output not interrupted
+        - Recovery, stop or tool-guard problem
+        - Structured logging problem
+        - Install, configuration or crash
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Think Brake version, DSH version and OS.
+      placeholder: "0.3.0 / 0.3.0-rc.4 / Windows 11"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Expected behavior, actual behavior and whether it is reproducible.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Prompt or workload shape, channel (hidden reasoning vs visible response), model/provider and relevant redacted logs. Do not include real secrets.
+      placeholder: Steps, output shape, and redacted events.jsonl excerpt around the failure.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant configuration
+      description: Mode, detector/logging settings changed from defaults, and log/metrics paths if non-default.
+      placeholder: "mode: auto; all other settings default"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and removed credentials, personal data and proprietary content.
+          required: true

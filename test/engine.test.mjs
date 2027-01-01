@@ -504,8 +504,8 @@ test('forced final: closing turn is bounded, has no tools, and metrics attribute
   assert.equal(finalTurn.forcedFinal, true);
   assert.equal(finalTurn.forcedReason, 'user-now');
   assert.equal(finalTurn.tier, 'complex');
-  assert.equal(finalTurn.softHits, 1);
-  assert.equal(finalTurn.hardHits, 1);
+  assert.equal(finalTurn.softHits, 0, 'forced final must not fabricate budget pressure');
+  assert.equal(finalTurn.hardHits, 0);
   assert.equal(finalTurn.steps, 0);
   assert.equal(finalTurn.promptChars, 0);
   assert.match(finalTurn.activeSteerText, /final answer only/);
@@ -516,7 +516,7 @@ test('forced final: closing turn is bounded, has no tools, and metrics attribute
   finalTurn = engine.getTurn(agent);
   assert.equal(finalTurn.steps, 1);
   assert.equal(finalTurn.level, 2);
-  assert.equal(finalTurn.hardHits, 1);
+  assert.equal(finalTurn.hardHits, 0, 'a forced final step is not a real hard-budget threshold hit');
   assert.equal(engine.shouldRejectPreStep(agent, 2, T0 + 1102), true);
   assert.equal(engine.shouldRejectPreStep(agent, 3, T0 + 1102), false);
   const denied = callTool(engine, agent, 'bash', { command: 'echo hi' }, { now: T0 + 1102 });
@@ -797,6 +797,93 @@ test('remind mode warns on degeneration without cancelling or forcing a final tu
   assert.match(engine.steeringText(agent), /degenerate output detected/);
   assert.equal(engine.drainingEffects(agent).length, 1);
   assert.equal(engine.getTurn(agent).forcedFinal, false);
+});
+
+test('switching a latched remind-mode degeneration to auto issues force-final only once', () => {
+  const engine = makeEngine({ budgetEnabled: false, mode: 'remind', detector: { enabled: true } });
+  const agent = { session: { id: 's-latched-auto' } };
+  beginTurn(engine, agent);
+  const repeated = 'I should inspect every possibility before answering. '.repeat(50);
+  assert.equal(engine.onAssistantFrame(agent, { type: 'chunk', turn: 1, step: 1, chunk: { type: 'reasoning-delta', text: repeated } }, T0), null);
+  assert.equal(engine.getTurn(agent).degenerationTriggered, true);
+  const switched = engine.parseCommand(agent, 'auto', T0 + 1);
+  assert.equal(switched.ok, true);
+  assert.equal(switched.forceFinal.reason, 'degeneration-repetition');
+  const begun = engine.beginForcedFinal(agent, switched.forceFinal.reason, switched.forceFinal.detail, T0 + 1);
+  assert.equal(begun.followup, true);
+  assert.equal(begun.recoveryAttempt, 1);
+  assert.equal(engine.parseCommand(agent, 'auto', T0 + 2).forceFinal, undefined);
+  assert.equal(engine.beginForcedFinal(agent, switched.forceFinal.reason, switched.forceFinal.detail, T0 + 2), null);
+});
+
+test('installed DSH read-only tools are blocked at hard budget while str_replace_editor is recognized as a write', () => {
+  const names = ['read_image', 'session_search', 'session_event_search', 'session_trace', 'job_list', 'job_output', 'terminal_read', 'team_task_get'];
+  for (const name of names) {
+    const engine = makeEngine();
+    const agent = { session: { id: `s-tool-${name}` } };
+    beginTurn(engine, agent);
+    addSteps(engine, agent, 24);
+    const denial = callTool(engine, agent, name, {});
+    assert.equal(denial?.info.code, 'THINK_BRAKE_READONLY', name);
+    assert.equal(engine.getTurn(agent).readOnlyBlocks, 1, name);
+  }
+
+  const engine = makeEngine();
+  const agent = { session: { id: 's-editor-write' } };
+  beginTurn(engine, agent, SHORT_PROMPT);
+  assert.equal(callTool(engine, agent, 'str_replace_editor', { command: 'str_replace', path: 'a.js', old_str: 'x', new_str: 'y' }), undefined);
+  assert.equal(engine.getTurn(agent).writeUsed, true);
+  assert.equal(engine.getTurn(agent).tier, 'complex');
+
+  const heuristicAgent = { session: { id: 's-heuristic-write' } };
+  beginTurn(engine, heuristicAgent, SHORT_PROMPT);
+  assert.equal(engine.isWriteTool('custom_patch_tool'), true);
+  assert.equal(engine.isWriteTool('mystery_probe'), false);
+  assert.equal(engine.isReadOnlyTool('mystery_probe'), false, 'unknown tools are never assumed read-only');
+
+  const openEngine = makeEngine();
+  const openAgent = { session: { id: 's-open-readonly' } };
+  beginTurn(openEngine, openAgent, SHORT_PROMPT);
+  assert.equal(openEngine.isReadOnlyTool('open'), true);
+  assert.equal(openEngine.isWriteTool('open'), false, 'an explicit read-only tool is not overridden by the write-like heuristic');
+  assert.equal(callTool(openEngine, openAgent, 'open', { path: 'a.js' }), undefined);
+  assert.equal(openEngine.getTurn(openAgent).tier, 'short');
+  assert.equal(openEngine.getTurn(openAgent).writeUsed, false);
+
+  const overridden = new BrakeEngine({
+    budgetEnabled: true,
+    detector: { enabled: false },
+    readOnlyTools: ['open', 'custom_open'],
+    writeTools: ['edit', 'open'],
+  });
+  assert.equal(overridden.isWriteTool('open'), true, 'an explicit write entry wins over a conflicting read-only entry');
+  assert.equal(overridden.isReadOnlyTool('open'), false);
+  assert.equal(overridden.isWriteTool('custom_open'), false, 'explicit read-only entries win over the write-like heuristic');
+});
+
+test('default degeneration recovery reports no synthetic budget hits or saved steps', () => {
+  const engine = new BrakeEngine();
+  const agent = { session: { id: 's-honest-metrics' } };
+  const repeated = 'I should inspect every possibility before answering. '.repeat(50);
+  beginTurn(engine, agent);
+  const cut = engine.onAssistantFrame(agent, { type: 'chunk', turn: 1, step: 1, chunk: { type: 'reasoning-delta', text: repeated } }, T0);
+  engine.beginForcedFinal(agent, cut.forceFinal.reason, cut.forceFinal.detail, T0);
+  closeTurn(engine, agent, T0 + 1, 1, { kind: 'aborted', reason: { kind: 'hook', reason: 'think-brake: degeneration-repetition' } });
+  engine.onSessionEvent(agent, { type: 'turn/start', data: { turn: 2 } }, T0 + 2);
+  assert.equal(engine.onAssistantFrame(agent, { type: 'chunk', turn: 2, step: 1, chunk: { type: 'text-delta', text: 'Recovered answer using verified evidence.' } }, T0 + 3), null);
+  closeTurn(engine, agent, T0 + 4, 2);
+  assert.deepEqual(engine.history.map(row => [row.softHits, row.hardHits, row.estimatedSavedSteps]), [[0, 0, 0], [0, 0, 0]]);
+  assert.equal(engine.history[0].degenerationTriggered, true);
+  assert.equal(engine.history[0].forcedFinal, false);
+  assert.equal(engine.history[1].forcedFinal, true);
+  assert.equal(engine.history[1].finalOutcome, 'answered');
+  assert.equal(engine.history[1].usedBrake, true);
+  assert.equal(engine.totals.degenerationHits, 1);
+  assert.equal(engine.totals.forcedFinals, 1);
+  assert.equal(engine.totals.finalAnswers, 1);
+  assert.equal(engine.totals.softHits, 0);
+  assert.equal(engine.totals.hardHits, 0);
+  assert.equal(engine.totals.estimatedSavedSteps, 0);
 });
 
 function pick(object, keys) {

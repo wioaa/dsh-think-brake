@@ -1,4 +1,4 @@
-import { normalizeConfig } from './config.js';
+import { normalizeConfig, WRITE_LIKE_TOOL_NAME } from './config.js';
 import { DegenerationDetector } from './detector.js';
 
 export const AUTO = 'auto';
@@ -45,11 +45,17 @@ const HARD_STEER = [
 ].join(' ');
 
 export class BrakeEngine {
-  constructor(config) {
+  constructor(config, options = {}) {
     this.config = normalizeConfig(config);
+    this.observer = typeof options.onEvent === 'function' ? options.onEvent : null;
     this.states = new Map();
     this.history = [];
     this.totals = emptyTotals();
+  }
+
+  emit(event, fields = {}, level = 'info') {
+    if (!this.observer) return;
+    try { this.observer(event, fields, level); } catch (_) { /* diagnostics must never break a turn */ }
   }
 
   loadMetrics(data) {
@@ -153,7 +159,8 @@ export class BrakeEngine {
     const state = this.ensureAgent(agent);
     const effects = state.effects;
     state.effects = [];
-    return effects;
+    if (!state.turn || this.modeOfState(state) === OFF) return [];
+    return effects.filter(effect => effect.type === 'injectSteering' && effect.turn === state.turn.turn);
   }
 
   queueEffect(agent, effect) {
@@ -204,7 +211,26 @@ export class BrakeEngine {
         this.evaluateBudget(agent, state, state.turn, now, mode === AUTO);
       }
     }
-    return { ok: true, text: `思考刹车已切换为：${labels[mode]}。`, mode };
+    const result = { ok: true, text: `思考刹车已切换为：${labels[mode]}。`, mode };
+    /*
+     * Degeneration stays latched after a remind-mode hit. Switching to auto must
+     * honour that evidence instead of leaving a cancelled-only path unreachable.
+     */
+    if (mode === AUTO && state.turn?.degenerationTriggered && !state.turn.cancelRequested
+      && !state.turn.requestCutoffRequested) {
+      result.forceFinal = {
+        reason: state.turn.degenerationReason,
+        detail: state.turn.degenerationDetail,
+      };
+    }
+    this.emit('mode/changed', {
+      sessionId: state.sessionId,
+      turn: state.turn?.turn ?? null,
+      mode,
+      latchedDegeneration: Boolean(state.turn?.degenerationTriggered),
+      schedulesForceFinal: Boolean(result.forceFinal),
+    });
+    return result;
   }
 
   parseCommand(agent, rawInput, now = Date.now()) {
@@ -309,6 +335,7 @@ export class BrakeEngine {
     const forced = options.forced === true;
     if (!forced) state.recoveryAttempts = 0;
     const turn = {
+      sessionId: state.sessionId,
       turn: turnNumber,
       startedAt: now,
       endedAt: null,
@@ -349,6 +376,7 @@ export class BrakeEngine {
       requestCutoffRequested: false,
       turnHardFired: false,
       finalTimedOut: false,
+      cancelRequested: false,
       forcedFinal: forced,
       startedAsFinal: forced,
       forcedReason: forced ? state.forcedReason : null,
@@ -359,13 +387,19 @@ export class BrakeEngine {
     if (forced) {
       turn.tier = 'complex';
       turn.level = LEVEL_HARD;
-      turn.softHits = 1;
-      turn.hardHits = 1;
       turn.activeSteerText = typeof state.forcedReason === 'string' && state.forcedReason.startsWith('degeneration-')
         ? DEGENERATION_STEER
         : FINAL_STEER;
       turn.promptClassified = true;
     }
+    this.emit('turn/started', {
+      sessionId: state.sessionId,
+      turn: turn.turn,
+      tier: turn.tier,
+      forcedFinal: forced,
+      recoveryAttempt: turn.recoveryAttempt,
+      startedMidTurn: turn.startedMidTurn,
+    });
     state.turn = turn;
     state.lastTurn = Math.max(state.lastTurn, turnNumber);
     if (forced) {
@@ -415,6 +449,7 @@ export class BrakeEngine {
       turn.steps += 1;
       turn.currentStepReasoning = 0;
       turn.attempt = null;
+      this.emit('step/started', { sessionId: state.sessionId, turn: turn.turn, step: data.step, steps: turn.steps, reasoningChars: turn.reasoningChars, recoveryAttempt: turn.recoveryAttempt }, 'debug');
       if (!turn.forcedFinal && this.modeOfState(state) !== OFF) {
         this.evaluateBudget(agent, state, turn, now, this.modeOfState(state) === AUTO);
       }
@@ -446,6 +481,15 @@ export class BrakeEngine {
     turn.tier = classification.tier;
     const naturalMode = turn.forcedFinal ? null : this.initialModeFromPrompt(prompt);
     if (naturalMode !== null) state.modeOverride = naturalMode;
+    this.emit('prompt/classified', {
+      sessionId: state.sessionId,
+      turn: turn.turn,
+      promptChars: turn.promptChars,
+      tier: turn.tier,
+      complexTrait: turn.hasComplexTrait,
+      naturalMode,
+      mode: this.modeOfState(state),
+    }, 'debug');
     if (this.modeOfState(state) !== OFF) {
       this.evaluateBudget(agent, state, turn, now, this.modeOfState(state) === AUTO);
     }
@@ -501,6 +545,7 @@ export class BrakeEngine {
         turn.requestCutoffRequested = true;
         turn.level = LEVEL_HARD;
         if (turn.hardHits === 0) turn.hardHits += 1;
+        this.emit('reasoning/hard-threshold', { sessionId: state.sessionId, turn: turn.turn, currentStepReasoning: turn.currentStepReasoning, hardReasoningChars: limits.hardReasoningChars, hardHits: turn.hardHits }, 'warn');
         return {
           forceFinal: {
             reason: 'reasoning-budget',
@@ -510,12 +555,23 @@ export class BrakeEngine {
       }
     }
     if (turn.requestCutoffRequested || turn.degenerationTriggered) return null;
-    const hit = turn.detector.push(chunk.text);
+    const hit = turn.detector.push(chunk.text, { channel: reasoning ? 'reasoning' : 'visible' });
     if (!hit) return null;
     turn.degenerationTriggered = true;
     turn.degenerationReason = hit.reason;
     turn.degenerationDetail = hit.detail;
     turn.activeSteerText = DEGENERATION_STEER;
+    this.emit('degeneration/detected', {
+      sessionId: state.sessionId,
+      turn: turn.turn,
+      channel: reasoning ? 'reasoning' : 'visible',
+      reason: hit.reason,
+      metrics: hit.metrics,
+      mode,
+      outputChars: turn.outputChars,
+      reasoningChars: turn.reasoningChars,
+      recoveryAttempt: turn.recoveryAttempt,
+    }, 'warn');
     if (mode === AUTO) {
       turn.level = LEVEL_HARD;
       turn.requestCutoffRequested = true;
@@ -523,7 +579,8 @@ export class BrakeEngine {
     }
     if (mode === REMIND) {
       if (this.config.injectSteeringMessages) {
-        state.effects.push({ type: 'injectSteering', text: DEGENERATION_STEER, level: 'hard' });
+        state.effects.push({ type: 'injectSteering', text: DEGENERATION_STEER, level: 'hard', turn: turn.turn });
+        this.emit('steering/queued', { sessionId: state.sessionId, turn: turn.turn, level: 'hard', reason: 'degeneration', textChars: DEGENERATION_STEER.length }, 'debug');
       }
       else if (turn.softHits === 0) {
         turn.softHits = 1;
@@ -546,6 +603,7 @@ export class BrakeEngine {
       turn.hardHits += 1;
     }
     turn.activeSteerText = HARD_STEER;
+    this.emit('request/timed-out', { sessionId: state.sessionId, turn: turn.turn, attemptId, requestTimeoutMs: this.config.requestTimeoutMs, hardHits: turn.hardHits }, 'warn');
     return {
       forceFinal: {
         reason: 'request-timeout',
@@ -569,6 +627,7 @@ export class BrakeEngine {
       turn.hardHits += 1;
       turn.activeSteerText = HARD_STEER;
     }
+    this.emit('turn/timed-out', { sessionId: state.sessionId, turn: turn.turn, hardTurnMs: limits.hardTurnMs, hardHits: turn.hardHits }, 'warn');
     return {
       forceFinal: {
         reason: 'turn-timeout',
@@ -580,11 +639,17 @@ export class BrakeEngine {
   onFinalTimeout(agent, turnNumber, now = Date.now()) {
     const state = this.states.get(agent);
     const turn = state?.turn;
-    if (!turn || turn.turn !== turnNumber || !turn.forcedFinal || !turn.startedAsFinal || turn.finalTimedOut) return false;
+    if (!turn || turn.turn !== turnNumber || !turn.forcedFinal || !turn.startedAsFinal
+      || turn.finalTimedOut || turn.cancelRequested) return false;
     turn.finalTimedOut = true;
     turn.finalOutcome = 'timeout';
     turn.finalOutcomeDetail = `终答超过 ${this.config.finalTimeoutMs}ms`;
-    void now;
+    this.emit('final/timeout', {
+      sessionId: state?.sessionId,
+      turn: turn.turn,
+      recoveryAttempt: turn.recoveryAttempt,
+      elapsedMs: Math.max(0, now - turn.startedAt),
+    }, 'warn');
     return true;
   }
 
@@ -593,6 +658,8 @@ export class BrakeEngine {
     if (!turn || turn.forcedFinal) return turn?.level ?? LEVEL_HARD;
     const limits = this.effectiveLimits(turn);
     const elapsed = now - turn.startedAt;
+    const previousLevel = turn.level;
+    const previousSteers = turn.steersIssued;
     let level = LEVEL_OK;
     if (turn.steps >= limits.hardSteps
       || turn.toolCalls >= limits.hardToolCalls
@@ -623,8 +690,26 @@ export class BrakeEngine {
           type: 'injectSteering',
           text: turn.activeSteerText,
           level: level >= LEVEL_HARD ? 'hard' : 'soft',
+          turn: turn.turn,
         });
+        this.emit('steering/queued', { sessionId: state.sessionId, turn: turn.turn, level: level >= LEVEL_HARD ? 'hard' : 'soft', reason: 'budget', textChars: turn.activeSteerText.length }, 'debug');
       }
+    }
+    if (level !== previousLevel || turn.steersIssued !== previousSteers) {
+      this.emit('budget/evaluated', {
+        sessionId: state.sessionId,
+        turn: turn.turn,
+        previousLevel,
+        level,
+        tier: turn.tier,
+        steps: turn.steps,
+        toolCalls: turn.toolCalls,
+        currentStepReasoning: turn.currentStepReasoning,
+        elapsedMs: elapsed,
+        softHits: turn.softHits,
+        hardHits: turn.hardHits,
+        steersIssued: turn.steersIssued,
+      }, level > previousLevel ? 'info' : 'debug');
     }
     void agent;
     void allowHardState;
@@ -663,11 +748,21 @@ export class BrakeEngine {
       return this.denyTool(turn, name, exec, 'final', attemptCount, 'THINK_BRAKE_FINAL_ONLY',
         '思考刹车已进入最终回答阶段：所有工具均已禁用。请直接用已有证据回答用户；无法验证的部分请明确说明。');
     }
-    if (mode === OFF) return undefined;
+    if (mode === OFF) {
+      this.emit('tool/decision', { sessionId: state.sessionId, turn: turn.turn, toolName: name, allowed: true, reason: 'mode-off', attemptCount }, 'debug');
+      return undefined;
+    }
 
     this.evaluateBudget(agent, state, turn, now, mode === AUTO);
-    if (!this.config.budgetEnabled || mode !== AUTO || turn.level < LEVEL_HARD) return undefined;
-    if (this.isReadOnlyTool(name)) {
+    const readOnly = this.isReadOnlyTool(name);
+    const write = this.isWriteTool(name);
+    const shell = this.isShellTool(name);
+    if (!this.config.budgetEnabled || mode !== AUTO || turn.level < LEVEL_HARD) {
+      const reason = !this.config.budgetEnabled ? 'budget-disabled' : mode !== AUTO ? 'mode-not-auto' : 'below-hard-budget';
+      this.emit('tool/decision', { sessionId: state.sessionId, turn: turn.turn, toolName: name, allowed: true, reason, attemptCount, readOnly, write, shell, level: turn.level }, 'debug');
+      return undefined;
+    }
+    if (readOnly) {
       return this.denyTool(turn, name, exec, 'readonly', attemptCount, 'THINK_BRAKE_READONLY',
         `思考刹车：本回合探索预算已用尽，只读调查工具「${name}」已被拒绝。停止继续搜索，改用已有证据直接完成任务或给出最终答复；确有必要时只做写入/修改或构建验证。`);
     }
@@ -675,6 +770,7 @@ export class BrakeEngine {
       return this.denyTool(turn, name, exec, 'repeat', attemptCount, 'THINK_BRAKE_REPEAT',
         `思考刹车：已用尽完全相同的调用额度（同工具、同参数第 ${attemptCount} 次），本次「${name}」被拒绝。不要重复相同调用；请改变策略、使用已有结果，或直接给出最终答复。`);
     }
+    this.emit('tool/decision', { sessionId: state.sessionId, turn: turn.turn, toolName: name, allowed: true, reason: 'hard-budget-write-or-control', attemptCount, readOnly, write, shell, level: turn.level }, 'info');
     return undefined;
   }
 
@@ -693,15 +789,32 @@ export class BrakeEngine {
         argumentsPreview: previewValue(exec?.arguments, 160),
       });
     }
+    this.emit('tool/decision', {
+      sessionId: turn.sessionId ?? null,
+      turn: turn.turn,
+      toolName: name,
+      allowed: false,
+      kind,
+      code,
+      attemptCount,
+      blocks: turn.blocks,
+      readOnly: this.isReadOnlyTool(name),
+      write: this.isWriteTool(name),
+      shell: this.isShellTool(name),
+    }, 'info');
     return { reason, info: { ...THINK_BRAKE_INFO, code } };
   }
 
   isReadOnlyTool(name) {
-    return this.config.readOnlyTools.has(String(name ?? '').toLowerCase());
+    const normalized = String(name ?? '').toLowerCase();
+    return this.config.readOnlyTools.has(normalized) && !this.config.writeTools.has(normalized);
   }
 
   isWriteTool(name) {
-    return this.config.writeTools.has(String(name ?? '').toLowerCase());
+    const normalized = String(name ?? '').toLowerCase();
+    if (this.config.writeTools.has(normalized)) return true;
+    if (this.config.readOnlyTools.has(normalized)) return false;
+    return WRITE_LIKE_TOOL_NAME.test(normalized);
   }
 
   isShellTool(name) {
@@ -728,6 +841,8 @@ export class BrakeEngine {
     }
     const limits = this.effectiveLimits(turn);
     turn.forcedFinal = true;
+    turn.cancelRequested = true;
+    turn.requestCutoffRequested = true;
     turn.cutoffReason = reason;
     turn.cutoffDetail = detail;
     turn.recoveryAttempt = recoveryAttempt;
@@ -737,6 +852,18 @@ export class BrakeEngine {
     state.awaitingSince = followup ? now : 0;
     state.forcedReason = followup ? reason : null;
     state.forcedDetail = followup ? detail : null;
+    this.emit('forced-final/began', {
+      sessionId: state.sessionId,
+      turn: turn.turn,
+      reason,
+      startedAsFinal: turn.startedAsFinal,
+      recoveryAttempt,
+      followup,
+      steps: turn.steps,
+      toolCalls: turn.toolCalls,
+      reasoningChars: turn.reasoningChars,
+      outputChars: turn.outputChars,
+    });
     return {
       turn: turn.turn,
       reason,
@@ -761,10 +888,12 @@ export class BrakeEngine {
     state.forcedDetail = null;
     if (state.turn) {
       state.turn.forcedFinal = false;
+      state.turn.cancelRequested = false;
       state.turn.cutoffReason = null;
       state.turn.cutoffDetail = null;
       state.turn.requestCutoffRequested = false;
     }
+    this.emit('forced-final/aborted', { sessionId: state.sessionId, turn: state.turn?.turn ?? null });
   }
 
   onFinalFollowupSent(agent, now = Date.now()) {
@@ -777,6 +906,7 @@ export class BrakeEngine {
     const turn = state.turn;
     if (!turn) return null;
     state.turn = null;
+    state.effects = [];
     turn.endedAt = now;
     if (turn.attempt) turn.attempt = null;
     if (reason?.kind === 'completed') state.recoveryAttempts = 0;
@@ -827,10 +957,27 @@ export class BrakeEngine {
       finalOutcomeDetail: finalTurn ? turn.finalOutcomeDetail : null,
       outcome: reasonName(reason),
       incomplete: incomplete === true,
-      usedBrake: turn.softHits > 0 || turn.hardHits > 0 || turn.blocks > 0 || turn.cutoffReason != null,
+      usedBrake: turn.softHits > 0 || turn.hardHits > 0 || turn.blocks > 0 || turn.cutoffReason != null || finalTurn,
       estimatedSavedSteps,
     };
     this.history.push(record);
+    this.emit('turn/closed', {
+      sessionId: state.sessionId,
+      turn: turn.turn,
+      outcome: record.outcome,
+      incomplete: record.incomplete,
+      tier: turn.tier,
+      steps: turn.steps,
+      toolCalls: turn.toolCalls,
+      blocks: turn.blocks,
+      forcedFinal: finalTurn,
+      finalOutcome: record.finalOutcome,
+      recoveryAttempt: record.recoveryAttempt,
+      softHits: record.softHits,
+      hardHits: record.hardHits,
+      degenerationHits: record.degenerationTriggered ? 1 : 0,
+      estimatedSavedSteps,
+    });
     if (this.history.length > this.config.maxHistory) {
       this.history.splice(0, this.history.length - this.config.maxHistory);
     }

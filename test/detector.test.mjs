@@ -259,10 +259,72 @@ test('a stop marker at the very end is allowed because the model actually stoppe
   assert.equal(detector.hit, null);
 });
 
+test('stop words in hidden reasoning do not interrupt normal coding analysis', () => {
+  const continuation = Array.from({ length: 6 }, (_, i) => `Next step ${i}: inspect component ${String.fromCharCode(0x4e00 + i * 971)} and update the state machine before rerunning the focused regression suite for variant ${i * 17}.`).join(' ');
+  for (const text of [`The plan is to revise this branch.\nfinal\n${continuation}`, `Compare these states.\nstopped stopped stopped\n${continuation}`]) {
+    const reasoning = new DegenerationDetector();
+    assert.equal(reasoning.push(text, { channel: 'reasoning' }), null);
+    assert.equal(reasoning.hit, null);
+    const visible = new DegenerationDetector();
+    assert.equal(visible.push(text, { channel: 'visible' })?.reason, 'degeneration-stop-marker');
+  }
+});
+
+test('standalone markers in hidden reasoning cannot combine with a later visible answer', () => {
+  const reasoning = new DegenerationDetector();
+  assert.equal(reasoning.push('The implementation plan is ready.\nfinal\nstopped\nNeed to verify the tests next.', { channel: 'reasoning' }), null);
+  const answer = [
+    'Here is the verified result for the requested change.',
+    'I updated the parser, added regression coverage, and ran the full suite.',
+    'All checks passed, and no further edits are needed.',
+    'The release notes should mention the new compatibility behavior for older configuration files.',
+  ].join(' ');
+  assert.ok(answer.length > 200);
+  assert.equal(reasoning.push(answer, { channel: 'visible' }), null, 'hidden reasoning markers are not visible answer markers');
+  assert.equal(reasoning.push('\nfinal\n' + answer, { channel: 'visible' })?.reason, 'degeneration-stop-marker', 'a real visible marker still applies');
+});
+
+test('reasoning mode still catches actual repetition and whitespace degeneration', () => {
+  const repeated = new DegenerationDetector();
+  let hit = null;
+  for (let i = 0; i < 40 && !hit; i += 1) hit = repeated.push('I should inspect every possibility before answering. ', { channel: 'reasoning' });
+  assert.equal(hit?.reason, 'degeneration-repetition');
+  const blanks = new DegenerationDetector();
+  assert.equal(blanks.push('\n'.repeat(120), { channel: 'reasoning' })?.reason, 'degeneration-whitespace');
+});
+
+test('large repeated blocks separated by changing gaps are detected on the third copy', () => {
+  const block = Array.from({ length: 900 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 37) % 20000))).join('');
+  const parts = Array.from({ length: 6 }, (_, k) => block + Array.from({ length: 100 }, (_, i) => String.fromCharCode(0x6000 + ((k * 131 + i * 17) % 20000))).join(''));
+  const detector = new DegenerationDetector();
+  assert.equal(detector.push(parts[0] + parts[1]), null, 'two copies are not enough');
+  let hit = null;
+  for (let i = 2; i < parts.length && !hit; i += 1) hit = detector.push(parts[i]);
+  assert.equal(hit?.reason, 'degeneration-repetition');
+  assert.equal(hit.metrics.kind, 'gap-tolerant-coverage');
+  assert.ok(hit.metrics.longestRepeatedChars >= 480);
+  assert.ok(hit.metrics.repeatedRatio >= 0.65);
+});
+
+test('repeated boilerplate sentences and two copies of a large block do not trigger gap coverage', () => {
+  const notes = new DegenerationDetector();
+  let hit = null;
+  const shared = 'This shared explanatory sentence is intentionally reused across sections to keep the format consistent for reviewers.';
+  for (let i = 0; i < 12 && !hit; i += 1) {
+    const unique = Array.from({ length: 120 }, (_, j) => String.fromCharCode(0x4e00 + ((i * 131 + j * 17 + i * j) % 20000))).join('');
+    hit = notes.push(`Review note ${i}: ${unique} ${shared} `);
+  }
+  assert.equal(hit, null);
+  const block = Array.from({ length: 900 }, (_, i) => String.fromCharCode(0x4e00 + ((i * 41) % 20000))).join('');
+  const twice = new DegenerationDetector();
+  assert.equal(twice.push(block + '第一段不同间隔'.repeat(12) + block + '第二段另一个间隔'.repeat(12)), null);
+});
+
 test('detector options are validated and once hit it stays latched', () => {
   assert.throws(() => normalizeDetectorConfig({ repeatMaxUniqueRatio: 2 }), /must be in/);
   assert.throws(() => normalizeDetectorConfig({ stopMarkers: [] }), /non-empty array/);
   assert.throws(() => normalizeDetectorConfig({ maxRecoveryAttempts: -1 }), /non-negative integer/);
+  assert.throws(() => normalizeDetectorConfig({ repeatCoverageMinOccurrences: 1 }), /at least 2/);
   assert.throws(() => normalizeDetectorConfig({ longRepeatMinMatchChars: 40000 }), /must not exceed/);
   assert.throws(() => normalizeDetectorConfig({ whitespaceMinBlankChars: 400 }), /must not exceed/);
   const detector = new DegenerationDetector({ stopMarkerContinueChars: 24, maxRecoveryAttempts: 1 });
