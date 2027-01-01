@@ -18,6 +18,7 @@ const SENSITIVE_KEY_PARTS = Object.freeze([
 ]);
 const SAFE_METRIC_SUFFIX = /(?:chars|bytes|length|count|size|ratio|ms|tokens)$/u;
 const SAFE_NUMERIC_KEYS = new Set(['currentstepreasoning']);
+const SAFE_META_KEYS = new Set(['tokenizer', 'tokenngram']);
 
 export class EventLogger {
   constructor({
@@ -127,6 +128,7 @@ function redact(value, depth) {
 function isSensitiveKey(normalized, value) {
   if (typeof value === 'number' && Number.isFinite(value)
     && (SAFE_METRIC_SUFFIX.test(normalized) || SAFE_NUMERIC_KEYS.has(normalized))) return false;
+  if (SAFE_META_KEYS.has(normalized)) return false;
   if (SENSITIVE_KEYS.has(normalized)) return true;
   if (normalized === 'raw' || normalized.startsWith('raw')) return true;
   if (normalized === 'path' || normalized.endsWith('path')) return true;

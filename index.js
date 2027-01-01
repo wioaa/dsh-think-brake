@@ -32,7 +32,7 @@ export function apply(ctx, rawConfig = {}) {
     onError: message => warn(message),
   });
   trace.event('plugin/loaded', {
-    version: '0.3.0',
+    version: '0.4.0',
     mode: config.mode,
     budgetEnabled: config.budgetEnabled,
     detector: {
@@ -61,6 +61,19 @@ export function apply(ctx, rawConfig = {}) {
       stopMarkerMinRepeats: config.detector.stopMarkerMinRepeats,
       stopMarkerContinueChars: config.detector.stopMarkerContinueChars,
       maxRecoveryAttempts: config.detector.maxRecoveryAttempts,
+    },
+    tokenNgram: {
+      enabled: config.tokenNgram.enabled,
+      mode: config.tokenNgram.mode,
+      channels: config.tokenNgram.channels,
+      tokenizer: config.tokenNgram.tokenizer,
+      ngramSize: config.tokenNgram.ngramSize,
+      windowTokens: config.tokenNgram.windowTokens,
+      minTokens: config.tokenNgram.minTokens,
+      checkEveryTokens: config.tokenNgram.checkEveryTokens,
+      minOccurrences: config.tokenNgram.minOccurrences,
+      minRepeatedTokens: config.tokenNgram.minRepeatedTokens,
+      minRepeatedRatio: config.tokenNgram.minRepeatedRatio,
     },
     recovery: {
       finalTimeoutMs: config.finalTimeoutMs,
@@ -489,7 +502,8 @@ export function apply(ctx, rawConfig = {}) {
     if (!fibers.has(agent)) installAgent(agent);
     const now = Date.now();
     trace?.event('session/event', { sessionId: session.id, type: event?.type ?? null, turn: event?.data?.turn ?? null, step: event?.data?.step ?? null, reasonKind: event?.reason?.kind ?? null }, 'debug');
-    engine.onSessionEvent(agent, event, now);
+    const result = engine.onSessionEvent(agent, event, now);
+    if (result) processResult(agent, result);
     flushEffects(agent);
     syncFinalRestriction(agent);
     if (event.type === 'turn/end') {

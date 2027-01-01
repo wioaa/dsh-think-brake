@@ -1,5 +1,6 @@
 import { normalizeConfig, WRITE_LIKE_TOOL_NAME } from './config.js';
 import { DegenerationDetector } from './detector.js';
+import { TokenNgramMonitor } from './token-ngram.js';
 
 export const AUTO = 'auto';
 export const REMIND = 'remind';
@@ -259,21 +260,23 @@ export class BrakeEngine {
     const state = this.ensureAgent(agent, now);
     const mode = state.modeOverride ?? this.config.mode;
     const modeLabels = { auto: '自动', remind: '仅提醒', off: '关闭' };
+    const ngram = this.config.tokenNgram;
+    const ngramLabel = ngram.enabled ? `词法近似·${ngram.mode === 'enforce' ? '强制执行' : '影子校准'}` : '关闭（默认）';
     const turn = state.turn;
     if (!turn) {
-      return `思考刹车：${modeLabels[mode]}（${mode}）｜当前空闲｜累计 ${this.totals.turns} 回合，拦截 ${this.totals.blocks} 次，强制终答 ${this.totals.forcedFinals} 次。`;
+      return `思考刹车：${modeLabels[mode]}（${mode}）｜当前空闲｜累计 ${this.totals.turns} 回合，拦截 ${this.totals.blocks} 次，强制终答 ${this.totals.forcedFinals} 次；Token N-gram：${ngramLabel}。`;
     }
     const limits = this.effectiveLimits(turn);
     const elapsed = Math.max(0, now - turn.startedAt);
     const base = `思考刹车：${modeLabels[mode]}（${mode}）｜回合 ${turn.turn}，档位 ${turn.tier}${turn.forcedFinal ? '，最终回答' : ''}｜`;
     if (turn.forcedFinal) {
-      return `${base}步骤 ${turn.steps}/${this.config.finalMaxSteps}，终答状态 ${turn.finalOutcome ?? '进行中'}，已耗时 ${(elapsed / 1000).toFixed(1)} 秒。`;
+      return `${base}步骤 ${turn.steps}/${this.config.finalMaxSteps}，终答状态 ${turn.finalOutcome ?? '进行中'}，已耗时 ${(elapsed / 1000).toFixed(1)} 秒；Token N-gram：${ngramLabel}。`;
     }
     if (!this.config.budgetEnabled) {
       const detector = this.config.detector;
-      return `${base}步骤 ${turn.steps}，工具调用 ${turn.toolCalls}，已生成 ${turn.outputChars} 字符${detector.enabled ? `；退化检测开启（重复唯一率 ≤ ${detector.repeatMaxUniqueRatio}、空白比例 ≥ ${1 - detector.whitespaceMaxNonWhitespaceRatio}、终止标记）` : '；退化检测关闭'}，累计退化命中 ${this.totals.degenerationHits} 次。`;
+      return `${base}步骤 ${turn.steps}，工具调用 ${turn.toolCalls}，已生成 ${turn.outputChars} 字符${detector.enabled ? `；退化检测开启（重复唯一率 ≤ ${detector.repeatMaxUniqueRatio}、空白比例 ≥ ${1 - detector.whitespaceMaxNonWhitespaceRatio}、终止标记）` : '；退化检测关闭'}；Token N-gram：${ngramLabel}；累计退化命中 ${this.totals.degenerationHits} 次。`;
     }
-    return `${base}步骤 ${turn.steps}/${limits.hardSteps}（软限 ${limits.softSteps}），工具调用 ${turn.toolCalls}/${limits.hardToolCalls}（软限 ${limits.softToolCalls}），推理 ${turn.reasoningChars} 字（单步硬预算 ${limits.hardReasoningChars}），拦截 ${turn.blocks} 次，已耗时 ${(elapsed / 1000).toFixed(1)} 秒。`;
+    return `${base}步骤 ${turn.steps}/${limits.hardSteps}（软限 ${limits.softSteps}），工具调用 ${turn.toolCalls}/${limits.hardToolCalls}（软限 ${limits.softToolCalls}），推理 ${turn.reasoningChars} 字（单步硬预算 ${limits.hardReasoningChars}），拦截 ${turn.blocks} 次，已耗时 ${(elapsed / 1000).toFixed(1)} 秒；Token N-gram：${ngramLabel}。`;
   }
 
   formatHistory() {
@@ -351,6 +354,7 @@ export class BrakeEngine {
       reasoningChars: 0,
       outputChars: 0,
       detector: new DegenerationDetector(this.config.detector),
+      tokenNgram: this.config.tokenNgram.enabled ? new TokenNgramMonitor(this.config.tokenNgram) : null,
       degenerationTriggered: false,
       degenerationReason: null,
       degenerationDetail: null,
@@ -457,13 +461,15 @@ export class BrakeEngine {
     }
     if (type === 'user/message') {
       const message = data;
-      if (message?.source?.kind !== 'user') return;
+      if (message?.source?.kind !== 'user') return null;
       const text = textOfMessage(message);
+      if (state.turn?.promptClassified) {
+        const naturalMode = this.initialModeFromPrompt(text);
+        return naturalMode === null ? null : this.activateNaturalMode(agent, state, naturalMode, now);
+      }
       // A GUI turn may deliver several human-authored messages; the first one owns the turn's task tier.
-      if (state.turn?.promptClassified) return;
       const turn = state.turn ?? this.ensureTurn(agent, undefined, undefined, now, true);
-      this.applyPrompt(agent, state, turn, text, now);
-      return;
+      return this.applyPrompt(agent, state, turn, text, now);
     }
     if (type === 'turn/end') {
       if (!state.turn || state.turn.turn !== data.turn) return;
@@ -480,7 +486,7 @@ export class BrakeEngine {
     turn.hasComplexTrait = classification.hasComplexTrait;
     turn.tier = classification.tier;
     const naturalMode = turn.forcedFinal ? null : this.initialModeFromPrompt(prompt);
-    if (naturalMode !== null) state.modeOverride = naturalMode;
+    const activation = this.activateNaturalMode(agent, state, naturalMode, now);
     this.emit('prompt/classified', {
       sessionId: state.sessionId,
       turn: turn.turn,
@@ -490,9 +496,16 @@ export class BrakeEngine {
       naturalMode,
       mode: this.modeOfState(state),
     }, 'debug');
-    if (this.modeOfState(state) !== OFF) {
+    if (naturalMode === null && this.modeOfState(state) !== OFF) {
       this.evaluateBudget(agent, state, turn, now, this.modeOfState(state) === AUTO);
     }
+    return activation;
+  }
+
+  activateNaturalMode(agent, state, naturalMode, now) {
+    if (naturalMode === null) return null;
+    const activated = this.setMode(agent, naturalMode, now);
+    return activated.forceFinal ? activated : null;
   }
 
   modeOfState(state) {
@@ -555,8 +568,37 @@ export class BrakeEngine {
       }
     }
     if (turn.requestCutoffRequested || turn.degenerationTriggered) return null;
-    const hit = turn.detector.push(chunk.text, { channel: reasoning ? 'reasoning' : 'visible' });
+    const channel = reasoning ? 'reasoning' : 'visible';
+    const hardHit = turn.detector.push(chunk.text, { channel });
+    const tokenHit = this.observeTokenNgram(state, turn, chunk.text, channel, mode, Boolean(hardHit));
+    const hit = hardHit ?? tokenHit;
     if (!hit) return null;
+    return this.triggerDegeneration(state, turn, hit, channel, mode, hardHit ? 'hard-rule' : 'token-ngram');
+  }
+
+  observeTokenNgram(state, turn, text, channel, mode, shadowedByHard) {
+    if (!turn.tokenNgram) return null;
+    const enforce = this.config.tokenNgram.mode === 'enforce' && mode !== OFF;
+    let hit = null;
+    for (const change of turn.tokenNgram.push(text, channel)) {
+      const { features, trigger } = change;
+      const base = { sessionId: state.sessionId, turn: turn.turn, operatingMode: mode, ngramMode: this.config.tokenNgram.mode, ...features };
+      this.emit('token-ngram/features', base, 'debug');
+      if (!trigger) continue;
+      const willEnforce = enforce && mode === AUTO && !shadowedByHard;
+      this.emit('token-ngram/would-trigger', { ...base, enforced: willEnforce, late: false }, 'warn');
+      if (enforce && !hit) {
+        hit = {
+          reason: 'degeneration-token-ngram',
+          detail: `近似词法 token 序列高度重复：最近 ${features.windowTokens} 个 token 中 ${(features.repeatedRatio * 100).toFixed(1)}% 的 ${features.ngramSize}-gram 至少出现 ${features.minOccurrences} 次，最长重复段 ${features.longestRepeatedTokens} token`,
+          metrics: { kind: 'lexical-token-ngram', tokenizer: this.config.tokenNgram.tokenizer, ...features },
+        };
+      }
+    }
+    return hit;
+  }
+
+  triggerDegeneration(state, turn, hit, channel, mode, source) {
     turn.degenerationTriggered = true;
     turn.degenerationReason = hit.reason;
     turn.degenerationDetail = hit.detail;
@@ -564,8 +606,9 @@ export class BrakeEngine {
     this.emit('degeneration/detected', {
       sessionId: state.sessionId,
       turn: turn.turn,
-      channel: reasoning ? 'reasoning' : 'visible',
+      channel,
       reason: hit.reason,
+      source,
       metrics: hit.metrics,
       mode,
       outputChars: turn.outputChars,
@@ -581,8 +624,7 @@ export class BrakeEngine {
       if (this.config.injectSteeringMessages) {
         state.effects.push({ type: 'injectSteering', text: DEGENERATION_STEER, level: 'hard', turn: turn.turn });
         this.emit('steering/queued', { sessionId: state.sessionId, turn: turn.turn, level: 'hard', reason: 'degeneration', textChars: DEGENERATION_STEER.length }, 'debug');
-      }
-      else if (turn.softHits === 0) {
+      } else if (turn.softHits === 0) {
         turn.softHits = 1;
       }
     }
@@ -902,12 +944,28 @@ export class BrakeEngine {
     state.awaitingSince = now;
   }
 
+  finishTokenNgram(state, turn) {
+    if (!turn.tokenNgram || this.modeOfState(state) === OFF) return;
+    for (const change of turn.tokenNgram.finish()) {
+      const base = {
+        sessionId: state.sessionId,
+        turn: turn.turn,
+        operatingMode: this.modeOfState(state),
+        ngramMode: this.config.tokenNgram.mode,
+        ...change.features,
+      };
+      this.emit('token-ngram/features', { ...base, late: true }, 'debug');
+      if (change.trigger) this.emit('token-ngram/would-trigger', { ...base, enforced: false, late: true }, 'warn');
+    }
+  }
+
   closeTurn(agent, state, reason, now, incomplete) {
     const turn = state.turn;
     if (!turn) return null;
     state.turn = null;
     state.effects = [];
     turn.endedAt = now;
+    this.finishTokenNgram(state, turn);
     if (turn.attempt) turn.attempt = null;
     if (reason?.kind === 'completed') state.recoveryAttempts = 0;
     const finalTurn = turn.startedAsFinal && turn.forcedFinal;
@@ -960,6 +1018,7 @@ export class BrakeEngine {
       usedBrake: turn.softHits > 0 || turn.hardHits > 0 || turn.blocks > 0 || turn.cutoffReason != null || finalTurn,
       estimatedSavedSteps,
     };
+    if (turn.tokenNgram) record.tokenNgram = turn.tokenNgram.summary();
     this.history.push(record);
     this.emit('turn/closed', {
       sessionId: state.sessionId,
@@ -977,6 +1036,7 @@ export class BrakeEngine {
       hardHits: record.hardHits,
       degenerationHits: record.degenerationTriggered ? 1 : 0,
       estimatedSavedSteps,
+      ...(record.tokenNgram ? { tokenNgram: record.tokenNgram } : {}),
     });
     if (this.history.length > this.config.maxHistory) {
       this.history.splice(0, this.history.length - this.config.maxHistory);
@@ -1007,6 +1067,7 @@ export function buildDegenerationFollowupMessage({ reason, attempt = 1, maxAttem
     'degeneration-repetition': 'it kept repeating the same content',
     'degeneration-whitespace': 'it degenerated into mostly empty lines or whitespace',
     'degeneration-stop-marker': 'it wrote stop/final-style markers repeatedly or on a standalone line but kept generating instead of stopping',
+    'degeneration-token-ngram': 'its approximate lexical token sequence kept repeating in a tight loop',
   }[reason] ?? 'it degenerated into repetitive or empty output';
   return [
     `[Think Brake] The previous generation was interrupted because ${cause}.`,
