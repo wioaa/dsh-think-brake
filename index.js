@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { BrakeEngine, buildFinalFollowupMessage, buildDegenerationFollowupMessage, AUTO } from './engine.js';
 import { MetricsStore } from './metrics.js';
 import { EventLogger } from './logger.js';
+import { PLUGIN_VERSION, registerSettingsRpc } from './settings.js';
 
 export const name = 'think-brake';
 export const inject = ['agents', 'commands', 'tools'];
@@ -32,7 +33,7 @@ export function apply(ctx, rawConfig = {}) {
     onError: message => warn(message),
   });
   trace.event('plugin/loaded', {
-    version: '0.4.0',
+    version: PLUGIN_VERSION,
     mode: config.mode,
     budgetEnabled: config.budgetEnabled,
     detector: {
@@ -523,6 +524,8 @@ export function apply(ctx, rawConfig = {}) {
   });
 
   for (const agent of ctx.agents.list()) installAgent(agent);
+
+  registerSettingsRpc(ctx, { engine, version: PLUGIN_VERSION, onEvent: (event, fields, level) => trace?.event(event, fields, level) });
 
   const persistInterval = setInterval(() => {
     if (!disposed && dirty) persist();
